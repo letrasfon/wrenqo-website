@@ -59,6 +59,10 @@ const crypto = require('crypto');
 const SYNC_ENTITIES = new Set([
   'customers', 'jobs', 'quotes', 'invoices', 'price_book', 'equipment', 'reminders',
   'messages',
+  // P0 §1 / C1: payments + job costs — queued locally since v3/v4 but
+  // never synced (dropped as unknown entities). The generic push/pull
+  // handlers apply to them; no per-entity special-casing touches them.
+  'payments', 'job_costs',
 ]);
 const MAX_PUSH_RECORDS = 500; // mirrors the Stage 2 MAX_SYNC_CHANGES
 const MAX_PULL_RECORDS = 5000;

@@ -704,6 +704,75 @@ async function polarApiPlan(email) {
   return plan;
 }
 
+// Cancel a customer's live Polar subscription(s) at the end of the current
+// billing period. Polar has NO dedicated cancel endpoint: cancelling at
+// period end is PATCH /v1/subscriptions/{id} with
+// { "cancel_at_period_end": true } (scope subscriptions:write) — see
+// https://polar.sh/docs/features/subscriptions/manage ("Every change on
+// this page is one call to Update Subscription (PATCH /v1/subscriptions/{id}),
+// except revoking") and
+// https://polar.sh/docs/api-reference/subscriptions/update. The subscription
+// stays `active` with its benefits until current_period_end and no renewal
+// is created. Returns { outcome, subscriptionIds, reason? } where outcome is
+// 'none' (no live subscription), 'already-cancelled' (every live
+// subscription was already set to cancel at period end), 'end-of-period'
+// (at least one subscription was just set to cancel), or 'failed' (Polar
+// could not be reached or refused the request — the caller must NOT delete
+// the account in that case, or billing would continue on a deleted account).
+// A missing POLAR_API_TOKEN means Polar cannot be checked at all; that
+// matches the existing read path (polarApiPlan returns null without a token)
+// and is reported as 'none'.
+async function polarCancelAtPeriodEnd(email) {
+  const token = String(process.env.POLAR_API_TOKEN || '');
+  if (!token) return { outcome: 'none', subscriptionIds: [] };
+  const headers = {
+    Authorization: 'Bearer ' + token,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
+  try {
+    const custRes = await fetch(
+      'https://api.polar.sh/v1/customers/?email=' + encodeURIComponent(email),
+      { headers }
+    );
+    if (!custRes.ok) {
+      return { outcome: 'failed', subscriptionIds: [], reason: 'customer lookup HTTP ' + custRes.status };
+    }
+    const custData = await custRes.json();
+    const items = custData.items || [];
+    const customer = Array.isArray(items) ? items[0] : null;
+    if (!customer || !customer.id) return { outcome: 'none', subscriptionIds: [] };
+    const subRes = await fetch(
+      'https://api.polar.sh/v1/subscriptions/?customer_id=' +
+        encodeURIComponent(customer.id) + '&limit=10',
+      { headers }
+    );
+    if (!subRes.ok) {
+      return { outcome: 'failed', subscriptionIds: [], reason: 'subscription lookup HTTP ' + subRes.status };
+    }
+    const subData = await subRes.json();
+    const subs = subData.items || [];
+    const live = subs.filter((s) => s.status === 'active' || s.status === 'trialing');
+    if (live.length === 0) return { outcome: 'none', subscriptionIds: [] };
+    const ids = live.map((s) => s.id);
+    let cancelledAny = false;
+    for (const s of live) {
+      if (s.cancel_at_period_end) continue;
+      const updRes = await fetch(
+        'https://api.polar.sh/v1/subscriptions/' + encodeURIComponent(s.id),
+        { method: 'PATCH', headers, body: JSON.stringify({ cancel_at_period_end: true }) }
+      );
+      if (!updRes.ok) {
+        return { outcome: 'failed', subscriptionIds: ids, reason: 'cancel HTTP ' + updRes.status + ' for ' + s.id };
+      }
+      cancelledAny = true;
+    }
+    return { outcome: cancelledAny ? 'end-of-period' : 'already-cancelled', subscriptionIds: ids };
+  } catch (e) {
+    return { outcome: 'failed', subscriptionIds: [], reason: String((e && e.message) || e) };
+  }
+}
+
 async function planForEmail(rawEmail) {
   const email = String(rawEmail || '').trim().toLowerCase();
   let pro = false;
@@ -839,18 +908,34 @@ function handleAuthStatus(req, res) {
 }
 
 // POST /api/auth/delete-account (Bearer token) — Google Play requires an
-// in-app account-deletion path. Records the removal (plan checks read
-// the LATEST pro-customers.jsonl record per email, so Pro access ends),
-// logs the deletion, clears any pending sign-in code for the email and
-// emails the team. Deleting the account does NOT cancel a live Polar
-// subscription (billing lives with Polar) — the team email says so, so
-// it can be cancelled from the Polar dashboard by hand.
+// in-app account-deletion path. Cancels any live Polar subscription FIRST,
+// at the end of the current billing period (the customer keeps what they
+// paid for, no renewal is created). Only after the Polar cancel succeeds
+// (or no live subscription exists) does it record the removal (plan checks
+// read the LATEST pro-customers.jsonl record per email, so Pro access ends),
+// log the deletion, clear any pending sign-in code for the email and email
+// the team. If the Polar cancel fails, NOTHING is recorded and the handler
+// answers 502 { ok:false, error:'polar_cancel_failed' } so the app can block
+// the deletion and tell the user to cancel from the Polar receipt/manage
+// link instead — deleting the account while billing continues is the exact
+// bug this fixes. Success answers 200
+// { ok:true, polarCancelled:'end-of-period'|'already-cancelled'|'none' }.
 async function handleAuthDeleteAccount(req, res) {
   const header = String(req.headers['authorization'] || '');
   const token = header.startsWith('Bearer ') ? header.slice(7) : '';
   const email = verifyAuthToken(token);
   if (!email) return jsonRes(res, 401, { ok: false, error: 'invalid token' });
   const at = new Date().toISOString();
+  const polar = await polarCancelAtPeriodEnd(email);
+  if (polar.outcome === 'failed') {
+    console.error('account deletion blocked: Polar cancel failed for ' + email + ': ' + (polar.reason || 'unknown'));
+    return jsonRes(res, 502, { ok: false, error: 'polar_cancel_failed' });
+  }
+  const polarNote = polar.outcome === 'end-of-period'
+    ? 'Polar subscription(s) ' + polar.subscriptionIds.join(', ') + ' set to cancel at the end of the current billing period — no further charges.'
+    : polar.outcome === 'already-cancelled'
+      ? 'Polar subscription(s) ' + polar.subscriptionIds.join(', ') + ' were already set to cancel at the end of the current billing period.'
+      : 'No live Polar subscription found for this email.';
   fs.appendFile(
     path.join(__dirname, 'pro-customers.jsonl'),
     JSON.stringify({ at, email, removed: true, reason: 'account-deletion' }) + '\n',
@@ -858,7 +943,7 @@ async function handleAuthDeleteAccount(req, res) {
   );
   fs.appendFile(
     path.join(__dirname, 'account-deletions.jsonl'),
-    JSON.stringify({ at, email }) + '\n',
+    JSON.stringify({ at, email, polarCancelled: polar.outcome, polarSubscriptionIds: polar.subscriptionIds }) + '\n',
     () => {}
   );
   otpStore.delete(email);
@@ -871,14 +956,13 @@ async function handleAuthDeleteAccount(req, res) {
     'Deleted: ' + at,
     '',
     'Pro access for this email has been removed on the server and the',
-    'deletion logged. If this email still has an ACTIVE Polar',
-    'subscription, cancel it from the Polar dashboard — deleting the',
-    'app account does not cancel billing.',
+    'deletion logged.',
+    polarNote,
   ].join('\n');
   let sent = await sendViaResend(TRIAL_TO, 'Wrenqo account deleted: ' + email, text);
   if (!sent) sent = await sendMailSmtp(TRIAL_TO, 'Wrenqo account deleted: ' + email, text);
   if (!sent) console.error('account deletion team mail failed');
-  return jsonRes(res, 200, { ok: true });
+  return jsonRes(res, 200, { ok: true, polarCancelled: polar.outcome });
 }
 
 // ------------------------------------------------------------ cloud sync

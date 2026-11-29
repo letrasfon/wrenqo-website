@@ -333,14 +333,35 @@ function registerSquareRoutes(ctx) {
     }
   }
 
+  // The caller's membership, technician-first like sync.js: an
+  // explicit technician join wins over the caller's own business.
+  // Null when there is no members table to ask. Used by the P0 §8
+  // owner-only check on connect/callback.
+  async function membershipForEmail(email) {
+    if (!pool) return null;
+    try {
+      const { rows } = await pool.query(
+        `SELECT business_id, role FROM members WHERE email = $1
+         ORDER BY (role = 'technician') DESC LIMIT 1`,
+        [String(email || '').toLowerCase()]
+      );
+      return rows.length
+        ? { businessId: rows[0].business_id, role: rows[0].role }
+        : null;
+    } catch (e) {
+      return null; // members table may not exist until first sync
+    }
+  }
+
   // OAuth state: signed, 10-minute, carries the email + business so
   // the callback needs no server-side session. Same HMAC shape as the
   // app's auth tokens (base64url payload + '.' + HMAC-SHA256).
-  function signState(email, businessId) {
+  function signState(email, businessId, role) {
     if (!stateKey) return null;
     const payload = Buffer.from(JSON.stringify({
       email,
       businessId,
+      role: role || 'owner',
       exp: Math.floor(Date.now() / 1000) + STATE_TTL_MS / 1000,
       nonce: crypto.randomBytes(8).toString('hex'),
     })).toString('base64url');
@@ -360,9 +381,9 @@ function registerSquareRoutes(ctx) {
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
     try {
       const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-      if (!data.email || !data.businessId || !data.exp) return null;
+      if (!data.email || !data.businessId || !data.role || !data.exp) return null;
       if (data.exp < Math.floor(Date.now() / 1000)) return null;
-      return { email: String(data.email), businessId: String(data.businessId) };
+      return { email: String(data.email), businessId: String(data.businessId), role: String(data.role) };
     } catch (e) {
       return null;
     }
@@ -377,11 +398,20 @@ function registerSquareRoutes(ctx) {
     if (!pool) {
       return jsonRes(res, 503, { ok: false, error: 'Square storage unavailable' });
     }
-    const businessId = await businessIdForEmail(email);
+    // P0 §8: connecting the shop's money apps is owner-only. A
+    // technician membership wins over the caller's own business (same
+    // rule as sync.js), so a tech can never link the shop's business
+    // to their own Square account.
+    const membership = await membershipForEmail(email);
+    if (membership && membership.role === 'technician') {
+      return jsonRes(res, 403, { ok: false, error: 'owner only' });
+    }
+    const businessId = (membership && membership.businessId) ||
+      await businessIdForEmail(email);
     if (!businessId) {
       return jsonRes(res, 503, { ok: false, error: 'Square storage unavailable' });
     }
-    const state = signState(email, businessId);
+    const state = signState(email, businessId, membership ? membership.role : 'owner');
     if (!state) {
       return jsonRes(res, 503, { ok: false, error: 'Square not configured' });
     }
@@ -415,6 +445,17 @@ function registerSquareRoutes(ctx) {
     const verified = verifyState(state);
     if (!verified) {
       return htmlRes(res, 400, sqPage('Square not connected', 'That sign-in link expired or is not valid. Please try connecting again from the Wrenqo app.'));
+    }
+    // P0 §8: the state was signed at connect time by an owner, but a
+    // replayed state — or a role that changed to technician since —
+    // must never link a tech's account to the shop. Re-check the live
+    // membership too; either check failing refuses the connection.
+    if (verified.role !== 'owner') {
+      return htmlRes(res, 403, sqPage('Square not connected', 'Only the business owner can connect Square. Please ask the shop owner to connect it.'));
+    }
+    const liveMembership = await membershipForEmail(verified.email);
+    if (liveMembership && liveMembership.role === 'technician') {
+      return htmlRes(res, 403, sqPage('Square not connected', 'Only the business owner can connect Square. Please ask the shop owner to connect it.'));
     }
     const creds = squareCreds();
     if (!creds.appId || !creds.appSecret) {
