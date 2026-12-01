@@ -16,6 +16,9 @@
 //                          without the env vars or a database it
 //                          answers 503
 //   GET  /api/quickbooks/status         (Bearer) -> { ok, connected }
+//   POST /api/quickbooks/disconnect     (Bearer, owner-only) -> revokes
+//                          the tokens at Intuit (best-effort) and
+//                          deletes the stored qb_tokens row
 //   POST /api/quickbooks/export-invoice (Bearer) { invoice } -> the
 //                          invoice mapped to QuickBooks Online's
 //                          invoice shape. MAPPING ONLY — nothing is
@@ -27,16 +30,20 @@
 // QBO shape: CustomerRef / DocNumber / TxnDate / DueDate / Line[] of
 // SalesItemLineDetail + TxnTaxDetail for the tax.
 //
-// SECURITY NOTE (launch-later): OAuth tokens are stored in plaintext
-// in qb_tokens. Token encryption at rest (e.g. AES-256-GCM with a key
-// from env QB_TOKEN_KEY) must land before real customer data flows
-// through this — the table shape already isolates tokens per business,
-// but a database leak today would expose them.
+// SECURITY (P1 §18): OAuth tokens are stored ENCRYPTED in qb_tokens
+// (AES-256-GCM, key from env QB_TOKEN_KEY — base64 of 32 bytes). A
+// token write is refused, never stored in plaintext, when the key is
+// missing or malformed (the connect is refused with 503 and the
+// failure is logged loudly). Rows written before encryption carry
+// plaintext and are re-encrypted in place on first use after the key
+// exists (lazy migration); realm_id is not a secret and stays plain.
 //
 // Env vars (Railway; the user creates them in the Intuit developer
 // portal — see QB_SETUP.md):
 //   QB_CLIENT_ID, QB_CLIENT_SECRET, QB_REDIRECT_URI
 //   (redirect URI must be exactly https://wrenqo.com/api/quickbooks/callback)
+//   QB_TOKEN_KEY (AES-256-GCM key for token encryption at rest;
+//   base64 of 32 random bytes — required, see SECURITY above)
 //
 // Usage:
 //   const qb = require('./quickbooks.js');
@@ -48,6 +55,82 @@
 'use strict';
 
 const crypto = require('crypto');
+
+// P1 §18 — token encryption at rest (AES-256-GCM). One factory, used
+// by both token modules (each with its own env var). Format:
+// 'enc1:' + base64(iv[12] || authTag[16] || ciphertext). The 'enc1:'
+// prefix marks an encrypted row; a value without it is a legacy
+// plaintext row (written before encryption) — decrypt() returns it
+// as-is so old rows keep working, and callers re-encrypt them in
+// place on first use. encrypt() returns null when the key is missing
+// or malformed, and callers MUST refuse the write then — never store
+// plaintext. Exported for tests.
+function createTokenCrypto(envVarName) {
+  let warned = false;
+  function warnOnce(msg) {
+    if (!warned) {
+      warned = true;
+      console.error(msg);
+    }
+  }
+  // The raw 32-byte key, or null. Reads process.env on every call so
+  // a key added without a restart is still picked up.
+  function key() {
+    const b64 = String(process.env[envVarName] || '').trim();
+    if (!b64) {
+      warnOnce('TOKEN ENCRYPTION NOT CONFIGURED: ' + envVarName + ' is missing — token writes will be refused, never stored in plaintext.');
+      return null;
+    }
+    let buf = null;
+    try {
+      buf = Buffer.from(b64, 'base64');
+    } catch (e) {
+      buf = null;
+    }
+    if (!buf || buf.length !== 32 || buf.toString('base64') !== b64) {
+      warnOnce('TOKEN ENCRYPTION MISCONFIGURED: ' + envVarName + ' must be base64 of exactly 32 bytes — token writes will be refused, never stored in plaintext.');
+      return null;
+    }
+    return buf;
+  }
+  function isLegacy(stored) {
+    return typeof stored !== 'string' || !stored.startsWith('enc1:');
+  }
+  function encrypt(plain) {
+    const k = key();
+    if (!k) return null;
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', k, iv);
+    const ct = Buffer.concat([cipher.update(String(plain), 'utf8'), cipher.final()]);
+    return 'enc1:' + Buffer.concat([iv, cipher.getAuthTag(), ct]).toString('base64');
+  }
+  // Plaintext string, or null when the value cannot be used (an
+  // encrypted row with no/invalid key, or a tampered/corrupt row).
+  // A legacy plaintext row decrypts to itself — the caller migrates it.
+  function decrypt(stored) {
+    if (typeof stored !== 'string' || !stored) return null;
+    if (isLegacy(stored)) return stored;
+    const k = key();
+    if (!k) return null;
+    let buf = null;
+    try {
+      buf = Buffer.from(stored.slice(5), 'base64');
+    } catch (e) {
+      return null;
+    }
+    if (!buf || buf.length < 28) return null;
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', k, buf.subarray(0, 12));
+      decipher.setAuthTag(buf.subarray(12, 28));
+      return Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString('utf8');
+    } catch (e) {
+      return null;
+    }
+  }
+  return { keyAvailable: () => key() !== null, isLegacy, encrypt, decrypt };
+}
+
+const qbCrypto = createTokenCrypto('QB_TOKEN_KEY');
 
 // 64 KB is plenty for one invoice JSON; the app's invoices are small.
 const MAX_BODY_BYTES = 64 * 1024;
@@ -171,6 +254,7 @@ function isQuickBooksRoute(method, urlPath) {
   if (method === 'GET' && urlPath === '/api/quickbooks/connect') return true;
   if (method === 'GET' && urlPath === '/api/quickbooks/callback') return true;
   if (method === 'GET' && urlPath === '/api/quickbooks/status') return true;
+  if (method === 'POST' && urlPath === '/api/quickbooks/disconnect') return true;
   if (method === 'POST' && urlPath === '/api/quickbooks/export-invoice') return true;
   return false;
 }
@@ -346,6 +430,14 @@ function registerQuickBooksRoutes(ctx) {
     if (!pool) {
       return htmlRes(res, 503, qbPage('QuickBooks not available', 'The QuickBooks connection storage is not reachable right now. Please try again later.'));
     }
+    // P1 §18: refuse the connect before exchanging the code when the
+    // encryption key is missing — the auth code is single-use, so
+    // exchanging it and then refusing to store the tokens would burn
+    // the sign-in for nothing.
+    if (!qbCrypto.keyAvailable()) {
+      console.error('quickbooks connect refused: QB_TOKEN_KEY is missing or malformed — token encryption is required');
+      return htmlRes(res, 503, qbPage('QuickBooks not configured', 'Token encryption is not set up on the server yet. Please try again later.'));
+    }
     // Exchange the authorization code for tokens (10 s cap, like the
     // server's other outbound calls).
     const controller = new AbortController();
@@ -388,6 +480,14 @@ function registerQuickBooksRoutes(ctx) {
     const refreshExpiresAt = tokenData.x_refresh_token_expires_in
       ? new Date(now + Number(tokenData.x_refresh_token_expires_in) * 1000).toISOString()
       : null;
+    // P1 §18: tokens are stored encrypted, never plaintext. A missing
+    // key refuses the write — the tokens are never written raw.
+    const encAccess = qbCrypto.encrypt(String(tokenData.access_token));
+    const encRefresh = qbCrypto.encrypt(String(tokenData.refresh_token));
+    if (!encAccess || !encRefresh) {
+      console.error('quickbooks callback refused to store tokens: QB_TOKEN_KEY is missing or malformed');
+      return htmlRes(res, 503, qbPage('QuickBooks not configured', 'Token encryption is not set up on the server yet. Please try connecting again later.'));
+    }
     try {
       await pool.query(
         `INSERT INTO qb_tokens (business_id, realm_id, access_token, refresh_token, expires_at, refresh_expires_at, updated_at)
@@ -399,7 +499,7 @@ function registerQuickBooksRoutes(ctx) {
            expires_at = EXCLUDED.expires_at,
            refresh_expires_at = EXCLUDED.refresh_expires_at,
            updated_at = now()`,
-        [verified.businessId, realmId, tokenData.access_token, tokenData.refresh_token, expiresAt, refreshExpiresAt]
+        [verified.businessId, realmId, encAccess, encRefresh, expiresAt, refreshExpiresAt]
       );
     } catch (e) {
       if (isDbFailure(e)) {
@@ -427,10 +527,260 @@ function registerQuickBooksRoutes(ctx) {
         [businessId]
       );
       if (!rows.length) return jsonRes(res, 200, { ok: true, connected: false });
+      // P1 §15: Intuit access tokens live 1 hour. Refresh proactively
+      // when the stored token is expiring, so a connected shop does
+      // not silently break an hour after connecting. A refresh that
+      // fails because the refresh token is dead deletes the row (the
+      // shop must reconnect); a transient failure keeps the row and
+      // the status stays connected — the next check retries.
+      const refreshed = await refreshAccessToken(businessId);
+      if (refreshed && refreshed.error === 'refresh_token_expired') {
+        return jsonRes(res, 200, { ok: true, connected: false, error: 'token_expired_reconnect' });
+      }
       return jsonRes(res, 200, { ok: true, connected: true, realmId: rows[0].realm_id });
     } catch (e) {
       if (isDbFailure(e)) return jsonRes(res, 503, { ok: false, error: 'quickbooks unavailable' });
       throw e;
+    }
+  }
+
+  // P1 §18 — lazy migration of a plaintext row written before
+  // encryption (e.g. the sandbox connect of 28 Nov 2026). The values
+  // do not change — only their storage form does. Best-effort: a
+  // failed UPDATE never fails the caller's request, and a missing key
+  // leaves the row working as plaintext until the key is set.
+  async function reEncryptLegacyRow(businessId, row) {
+    if (!pool) return;
+    if (!qbCrypto.isLegacy(row.access_token) && !qbCrypto.isLegacy(row.refresh_token)) return;
+    const encAccess = qbCrypto.encrypt(String(row.access_token || ''));
+    const encRefresh = row.refresh_token ? qbCrypto.encrypt(String(row.refresh_token)) : null;
+    if (!encAccess || (row.refresh_token && !encRefresh)) return;
+    try {
+      await pool.query(
+        'UPDATE qb_tokens SET access_token = $2, refresh_token = $3, updated_at = now() WHERE business_id = $1',
+        [businessId, encAccess, encRefresh]
+      );
+      console.error('quickbooks legacy plaintext token row re-encrypted for business');
+    } catch (e) { /* best-effort migration only */ }
+  }
+
+  // P1 §15 — token refresh. Intuit access tokens expire after 1 hour;
+  // the refresh token (90+ days) is exchanged for a fresh pair with
+  // grant_type=refresh_token. Returns { ok, fresh } where fresh=true
+  // means a new token was stored. When force is false, no call is made
+  // while the stored token still has more than 5 minutes of life.
+  // When Intuit answers invalid_grant the refresh token is dead — the
+  // row is deleted so the shop is honestly "not connected" instead of
+  // stuck on a token that can never work again. A network failure
+  // returns ok:false and keeps the row untouched.
+  async function refreshAccessToken(businessId, force) {
+    if (!pool) return { ok: false, error: 'no_storage' };
+    if (!qbConfigured() || !String(process.env.QB_CLIENT_SECRET || '').trim()) {
+      return { ok: false, error: 'not_configured' };
+    }
+    let row = null;
+    try {
+      const { rows } = await pool.query(
+        'SELECT access_token, refresh_token, expires_at, refresh_expires_at FROM qb_tokens WHERE business_id = $1',
+        [businessId]
+      );
+      if (!rows.length) return { ok: false, error: 'not_connected' };
+      row = rows[0];
+    } catch (e) {
+      if (isDbFailure(e)) return { ok: false, error: 'unavailable' };
+      throw e;
+    }
+    const expiresMs = Date.parse(String(row.expires_at || ''));
+    // P1 §18: decrypt the stored tokens before use. A legacy
+    // plaintext row decrypts to itself and is migrated below; an
+    // encrypted row with no/invalid key cannot be used at all — and
+    // the row is kept (a key problem must never destroy a valid
+    // token the way an invalid_grant does below).
+    const accessToken = qbCrypto.decrypt(row.access_token);
+    const refreshToken = row.refresh_token ? qbCrypto.decrypt(row.refresh_token) : null;
+    if (accessToken === null || (row.refresh_token && refreshToken === null)) {
+      console.error('quickbooks stored token cannot be decrypted — check QB_TOKEN_KEY');
+      return { ok: false, error: qbCrypto.keyAvailable() ? 'token_decrypt_failed' : 'token_encryption_not_configured' };
+    }
+    if (!force && !Number.isNaN(expiresMs) && expiresMs - Date.now() > 5 * 60 * 1000) {
+      // Token still fresh — no refresh needed. Migrate a legacy row
+      // in place while we are here (best-effort, never fails this).
+      await reEncryptLegacyRow(businessId, row);
+      return { ok: true, fresh: false };
+    }
+    if (!refreshToken) return { ok: false, error: 'no_refresh_token' };
+    // P1 §18: refuse the refresh before calling Intuit when the key
+    // is missing — the new tokens could not be stored encrypted, and
+    // a refresh may consume the old refresh token. The stored row
+    // stays untouched and keeps working until the key is set.
+    if (!qbCrypto.keyAvailable()) {
+      console.error('quickbooks token refresh refused: QB_TOKEN_KEY is missing or malformed — keeping the stored row');
+      return { ok: false, error: 'token_encryption_not_configured' };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    let tokenData = null;
+    let status = 0;
+    try {
+      const basic = Buffer.from(
+        String(process.env.QB_CLIENT_ID).trim() + ':' + String(process.env.QB_CLIENT_SECRET).trim()
+      ).toString('base64');
+      const tokenRes = await fetch(QB_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Basic ' + basic,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: refreshToken,
+        }).toString(),
+        signal: controller.signal,
+      });
+      status = tokenRes.status;
+      if (tokenRes.ok) tokenData = await tokenRes.json();
+    } catch (e) {
+      console.error('quickbooks token refresh error', e.message);
+      return { ok: false, error: 'unavailable' };
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!tokenData || !tokenData.access_token) {
+      // invalid_grant (400) = the refresh token is revoked/expired.
+      // Delete the row: the shop must reconnect, and keeping a dead
+      // token would only lie about the connection state.
+      if (status === 400) {
+        try {
+          await pool.query('DELETE FROM qb_tokens WHERE business_id = $1', [businessId]);
+        } catch (e) { /* row already gone or DB down — status answers it */ }
+        console.error('quickbooks refresh token dead for business, row deleted');
+        return { ok: false, error: 'refresh_token_expired' };
+      }
+      console.error('quickbooks token refresh failed', status);
+      return { ok: false, error: 'refresh_failed' };
+    }
+    const now = Date.now();
+    const expiresAt = new Date(now + Number(tokenData.expires_in || 3600) * 1000).toISOString();
+    const refreshExpiresAt = tokenData.x_refresh_token_expires_in
+      ? new Date(now + Number(tokenData.x_refresh_token_expires_in) * 1000).toISOString()
+      : String(row.refresh_expires_at || '');
+    // P1 §18: store the new pair encrypted. Intuit may not return a
+    // new refresh token — then the old (decrypted) one is re-stored,
+    // encrypted. The key was checked above, so encrypt() cannot fail
+    // here except if the key vanished mid-flight; guard anyway and
+    // keep the old row rather than writing plaintext.
+    const newRefreshPlain = tokenData.refresh_token ? String(tokenData.refresh_token) : refreshToken;
+    const encAccess = qbCrypto.encrypt(String(tokenData.access_token));
+    const encRefresh = qbCrypto.encrypt(newRefreshPlain);
+    if (!encAccess || !encRefresh) {
+      console.error('quickbooks token refresh succeeded at Intuit but the new tokens cannot be stored encrypted — keeping the old row');
+      return { ok: false, error: 'token_encryption_not_configured' };
+    }
+    try {
+      await pool.query(
+        `UPDATE qb_tokens SET access_token = $2, refresh_token = $3,
+           expires_at = $4, refresh_expires_at = $5, updated_at = now()
+         WHERE business_id = $1`,
+        [
+          businessId,
+          encAccess,
+          encRefresh,
+          expiresAt,
+          refreshExpiresAt || null,
+        ]
+      );
+    } catch (e) {
+      if (isDbFailure(e)) return { ok: false, error: 'unavailable' };
+      throw e;
+    }
+    return { ok: true, fresh: true };
+  }
+
+  // P1 §15 — disconnect (owner-only). Revokes the tokens at Intuit
+  // (best-effort: a failed revoke never blocks the disconnect — the
+  // row deletion is what disconnects the shop) and deletes the stored
+  // qb_tokens row. A technician can never disconnect the shop's
+  // QuickBooks account.
+  async function handleDisconnect(req, res) {
+    const email = verifyAuthToken(bearerToken(req));
+    if (!email) return jsonRes(res, 401, { ok: false, error: 'invalid token' });
+    if (!pool) return jsonRes(res, 503, { ok: false, error: 'QuickBooks storage unavailable' });
+    const membership = await membershipForEmail(email);
+    if (membership && membership.role === 'technician') {
+      return jsonRes(res, 403, { ok: false, error: 'owner only' });
+    }
+    const businessId = (membership && membership.businessId) ||
+      await businessIdForEmail(email);
+    if (!businessId) return jsonRes(res, 200, { ok: true, disconnected: false });
+    let refreshToken = null;
+    try {
+      const { rows } = await pool.query(
+        'SELECT refresh_token FROM qb_tokens WHERE business_id = $1',
+        [businessId]
+      );
+      if (!rows.length) return jsonRes(res, 200, { ok: true, disconnected: false });
+      // P1 §18: decrypt before revoking. A legacy row revokes with
+      // its plaintext value; an undecryptable row skips the revoke
+      // (the row deletion below is the disconnect either way).
+      refreshToken = qbCrypto.decrypt(rows[0].refresh_token);
+      if (rows[0].refresh_token && refreshToken === null) {
+        console.error('quickbooks disconnect: stored token cannot be decrypted, skipping Intuit revoke — check QB_TOKEN_KEY');
+      }
+    } catch (e) {
+      if (isDbFailure(e)) return jsonRes(res, 503, { ok: false, error: 'quickbooks unavailable' });
+      throw e;
+    }
+    if (refreshToken && qbConfigured() && String(process.env.QB_CLIENT_SECRET || '').trim()) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      try {
+        const basic = Buffer.from(
+          String(process.env.QB_CLIENT_ID).trim() + ':' + String(process.env.QB_CLIENT_SECRET).trim()
+        ).toString('base64');
+        await fetch('https://appcenter.intuit.com/api/v1/connection/revoke', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Basic ' + basic,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          body: new URLSearchParams({ token: String(refreshToken) }).toString(),
+          signal: controller.signal,
+        });
+      } catch (e) {
+        // Best-effort only: the row deletion below is the disconnect.
+        console.error('quickbooks revoke failed (continuing with disconnect)', e.message);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    try {
+      await pool.query('DELETE FROM qb_tokens WHERE business_id = $1', [businessId]);
+    } catch (e) {
+      if (isDbFailure(e)) return jsonRes(res, 503, { ok: false, error: 'quickbooks unavailable' });
+      throw e;
+    }
+    return jsonRes(res, 200, { ok: true, disconnected: true });
+  }
+
+  // P1 §15 — used by server.js handleAuthDeleteAccount: when an
+  // account is deleted, its stored QuickBooks tokens must go with it
+  // (the P0 delete left them behind). Best-effort: returns the number
+  // of rows deleted, never throws.
+  async function deleteTokensForEmail(email) {
+    if (!pool) return 0;
+    try {
+      const businessId = await businessIdForEmail(email);
+      if (!businessId) return 0;
+      const { rowCount } = await pool.query(
+        'DELETE FROM qb_tokens WHERE business_id = $1',
+        [businessId]
+      );
+      return rowCount || 0;
+    } catch (e) {
+      console.error('quickbooks deleteTokensForEmail failed', e.message);
+      return 0;
     }
   }
 
@@ -509,7 +859,7 @@ function registerQuickBooksRoutes(ctx) {
     return jsonRes(res, 200, { ok: true, quickbooksInvoice: qbInvoice, notes });
   }
 
-  return async function quickbooksHandler(req, res, urlPath) {
+  async function quickbooksHandler(req, res, urlPath) {
     try {
       if (req.method === 'GET' && urlPath === '/api/quickbooks/connect') {
         await handleConnect(req, res);
@@ -521,6 +871,10 @@ function registerQuickBooksRoutes(ctx) {
       }
       if (req.method === 'GET' && urlPath === '/api/quickbooks/status') {
         await handleStatus(req, res);
+        return true;
+      }
+      if (req.method === 'POST' && urlPath === '/api/quickbooks/disconnect') {
+        await handleDisconnect(req, res);
         return true;
       }
       if (req.method === 'POST' && urlPath === '/api/quickbooks/export-invoice') {
@@ -539,7 +893,12 @@ function registerQuickBooksRoutes(ctx) {
       }
       return true;
     }
-  };
+  }
+
+  // P1 §15: server.js calls this from handleAuthDeleteAccount so a
+  // deleted account's QuickBooks tokens are removed with it.
+  quickbooksHandler.deleteTokensForEmail = deleteTokensForEmail;
+  return quickbooksHandler;
 }
 
-module.exports = { registerQuickBooksRoutes, isQuickBooksRoute, handleQuickBooksUnavailable };
+module.exports = { registerQuickBooksRoutes, isQuickBooksRoute, handleQuickBooksUnavailable, createTokenCrypto };

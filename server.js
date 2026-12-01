@@ -123,14 +123,24 @@ function handleTrial(req, res) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: false, error: 'valid email required' }));
     }
-    // Trial-abuse rule: log the signup IP + device fingerprint, and flag a
-    // repeat trial (same IP or same device as an earlier request). The flag
-    // only goes to the team email — the customer-facing reply stays the
-    // same; a human decides whether it is a different business.
+    // Trial-abuse rule (P1 §6 — ENFORCED, not flag-only): one free
+    // trial per business. A repeat is a signup with the SAME EMAIL as an
+    // earlier request (any device), or the same IP / device fingerprint
+    // under a different email. A repeat gets NO new trial: the attempt is
+    // logged with trialBlocked:true (planForEmail skips blocked records,
+    // so a blocked signup can never create a trial window), the team is
+    // told, and the customer is told to sign in with the original email
+    // or subscribe. The trial itself is never blocked — only the free
+    // trial. A shared IP can false-match (one office, one IP); the
+    // pay-anyway path stays open and support can whitelist a genuine
+    // second business (the team email says so).
     const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
     const ip = forwarded || (req.socket && req.socket.remoteAddress) || '';
     const deviceFingerprint = String(data.deviceFingerprint || '').trim();
-    let repeatTrial = false;
+    const emailLower = email.toLowerCase();
+    let repeatEmail = false;
+    let repeatDevice = false;
+    let existingTrialEndsAt = null;
     try {
       const logPath = path.join(__dirname, 'trial-requests.jsonl');
       if (fs.existsSync(logPath)) {
@@ -140,15 +150,28 @@ function handleTrial(req, res) {
           let prev = null;
           try { prev = JSON.parse(line); } catch (e) { /* skip bad line */ }
           if (!prev) continue;
+          if (String(prev.email || '').trim().toLowerCase() === emailLower) {
+            repeatEmail = true;
+            // Earliest NON-blocked record governs the email's trial
+            // window (one trial per email, never extended by repeats).
+            if (!prev.trialBlocked && existingTrialEndsAt === null) {
+              const start = new Date(prev.at || '').getTime();
+              if (!isNaN(start)) {
+                existingTrialEndsAt = new Date(start + 14 * 24 * 3600 * 1000).toISOString();
+              }
+            }
+          }
           if ((ip && prev.ip === ip) || (deviceFingerprint && prev.deviceFingerprint === deviceFingerprint)) {
-            repeatTrial = true;
-            break;
+            repeatDevice = true;
           }
         }
       }
     } catch (e) {
       /* log unreadable — treat as first trial */
     }
+    const trialBlocked = repeatEmail || repeatDevice;
+    const repeatReason = repeatEmail ? 'same_email' : (repeatDevice ? 'same_device' : null);
+    const repeatTrial = trialBlocked;
     const record = {
       at: new Date().toISOString(),
       email,
@@ -158,6 +181,10 @@ function handleTrial(req, res) {
       ip,
       deviceFingerprint,
       repeatTrial,
+      // P1 §6: a blocked repeat is logged but must never create a trial
+      // window — planForEmail skips records with trialBlocked:true.
+      trialBlocked,
+      repeatReason,
     };
     // Always log the request (backup) even if mail is not configured.
     fs.appendFile(
@@ -176,30 +203,90 @@ function handleTrial(req, res) {
       'Device fingerprint: ' + (record.deviceFingerprint || '-'),
       'Received: ' + record.at,
     ];
-    if (repeatTrial) {
-      teamLines.push('', 'NOTE: same IP or device as an earlier request — per the trial rule, a repeat signup gets NO new trial (must pay). Reply only if this is a different business.');
+    if (trialBlocked) {
+      teamLines.push('', 'ENFORCED (P1 §6): this signup got NO new trial (' + (repeatReason === 'same_email' ? 'same email as an earlier trial' : 'same IP/device as an earlier trial, different email') + '). The customer was told to sign in with the original email or subscribe. Reply only if this is a genuinely different business — support can whitelist it.');
     }
     const teamText = teamLines.join('\n');
     const teamSubject = (repeatTrial ? 'REPEAT TRIAL? ' : '') + 'New free-trial request: ' + record.email;
-    const confirmText = [
-      'Hi,',
-      '',
-      'Thanks for requesting a free 14-day trial of Wrenqo.',
-      '',
-      'Your trial is already active — no waiting.',
-      '',
-      'Open the Wrenqo app and sign in with this email to start',
-      'using it. Your 14 days started the moment you signed up.',
-      '',
-      'What is Wrenqo? Field-service software for small home-service',
-      'shops - scheduling, dispatch, invoicing and payments in one',
-      'app, $39/month flat.',
-      '',
-      'Questions? Reply to this email or write to support@wrenqo.com.',
-      '',
-      'Thanks,',
-      'The Wrenqo team',
-    ].join('\n');
+    // P1 §6: a blocked repeat gets a different confirmation — never the
+    // "your trial is already active" text, which would be a lie for a
+    // signup that started no trial. The pay-anyway path stays open in
+    // every blocked message.
+    const trialEndsAt = trialBlocked
+      ? (repeatReason === 'same_email' ? existingTrialEndsAt : null)
+      : new Date(Date.now() + 14 * 24 * 3600 * 1000).toISOString();
+    let confirmSubject = 'Your Wrenqo trial request is received';
+    let confirmText;
+    if (trialBlocked && repeatReason === 'same_email' && existingTrialEndsAt && new Date(existingTrialEndsAt).getTime() > Date.now()) {
+      confirmSubject = 'Your Wrenqo trial is already running';
+      confirmText = [
+        'Hi,',
+        '',
+        'You already started a free trial with this email. Your trial',
+        'runs until ' + new Date(existingTrialEndsAt).toDateString() + ' —',
+        'open the Wrenqo app and sign in with this email to keep using',
+        'it. A second free trial can\'t be started for the same email.',
+        '',
+        'Questions? Reply to this email or write to support@wrenqo.com.',
+        '',
+        'Thanks,',
+        'The Wrenqo team',
+      ].join('\n');
+    } else if (trialBlocked && repeatReason === 'same_email') {
+      confirmSubject = 'Your Wrenqo trial has ended — subscribe to continue';
+      confirmText = [
+        'Hi,',
+        '',
+        'Your free trial with this email has ended. To keep using',
+        'Wrenqo, subscribe for $39/month at',
+        'https://wrenqo.com/field-service-software-pricing — your jobs',
+        'and customers stay on your phone.',
+        '',
+        'Questions? Reply to this email or write to support@wrenqo.com.',
+        '',
+        'Thanks,',
+        'The Wrenqo team',
+      ].join('\n');
+    } else if (trialBlocked) {
+      confirmSubject = 'This device already used a Wrenqo free trial';
+      confirmText = [
+        'Hi,',
+        '',
+        'This device already used a free trial of Wrenqo. Sign in with',
+        'the email you used for that trial, or subscribe for $39/month',
+        'at https://wrenqo.com/field-service-software-pricing to start',
+        'using Wrenqo.',
+        '',
+        'If this is a genuinely different business sharing one device',
+        'or internet connection, reply to this email and we will sort',
+        'it out.',
+        '',
+        'Questions? Reply to this email or write to support@wrenqo.com.',
+        '',
+        'Thanks,',
+        'The Wrenqo team',
+      ].join('\n');
+    } else {
+      confirmText = [
+        'Hi,',
+        '',
+        'Thanks for requesting a free 14-day trial of Wrenqo.',
+        '',
+        'Your trial is already active — no waiting.',
+        '',
+        'Open the Wrenqo app and sign in with this email to start',
+        'using it. Your 14 days started the moment you signed up.',
+        '',
+        'What is Wrenqo? Field-service software for small home-service',
+        'shops - scheduling, dispatch, invoicing and payments in one',
+        'app, $39/month flat.',
+        '',
+        'Questions? Reply to this email or write to support@wrenqo.com.',
+        '',
+        'Thanks,',
+        'The Wrenqo team',
+      ].join('\n');
+    }
     // Try Resend first, then Gmail SMTP as fallback.
     let teamSent = await sendViaResend(TRIAL_TO, teamSubject, teamText);
     if (!teamSent) {
@@ -207,24 +294,24 @@ function handleTrial(req, res) {
     }
     if (!teamSent) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, mailed: false }));
+      return res.end(JSON.stringify({ ok: true, mailed: false, trialGranted: !trialBlocked, trialBlocked, repeatReason, trialEndsAt }));
     }
     // Best-effort confirmation email to the customer.
     let confirmSent = await sendViaResend(
       record.email,
-      'Your Wrenqo trial request is received',
+      confirmSubject,
       confirmText
     );
     if (!confirmSent) {
       confirmSent = await sendMailSmtp(
         record.email,
-        'Your Wrenqo trial request is received',
+        confirmSubject,
         confirmText
       );
     }
     if (!confirmSent) console.error('trial confirm mail failed');
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, mailed: true }));
+    res.end(JSON.stringify({ ok: true, mailed: !!confirmSent, trialGranted: !trialBlocked, trialBlocked, repeatReason, trialEndsAt }));
   });
 }
 
@@ -719,40 +806,70 @@ async function polarApiPlan(email) {
 // (at least one subscription was just set to cancel), or 'failed' (Polar
 // could not be reached or refused the request — the caller must NOT delete
 // the account in that case, or billing would continue on a deleted account).
-// A missing POLAR_API_TOKEN means Polar cannot be checked at all; that
-// matches the existing read path (polarApiPlan returns null without a token)
-// and is reported as 'none'.
+// P1 §7 (C17 hardening): a missing POLAR_API_TOKEN is now 'failed', NOT
+// 'none' — the old code silently skipped the cancel entirely when the
+// token was unset, so deletion proceeded with no Polar check at all.
+// The live filter now also covers `past_due`, `unpaid` and `incomplete`
+// (a past_due subscription can recover and bill again, so it must be
+// cancelled too; `paused`/`canceled`/`incomplete_expired` bill nothing
+// and are skipped). All customers for the email and all of their
+// subscriptions are paged through (Polar defaults to 10 per page), and
+// the PATCH response body is verified to actually carry
+// cancel_at_period_end:true — a 200 alone is not proof the cancel stuck.
 async function polarCancelAtPeriodEnd(email) {
   const token = String(process.env.POLAR_API_TOKEN || '');
-  if (!token) return { outcome: 'none', subscriptionIds: [] };
+  if (!token) {
+    console.error('polar cancel FAILED: POLAR_API_TOKEN is missing — account deletion must be blocked, not skipped');
+    return { outcome: 'failed', subscriptionIds: [], reason: 'polar_token_missing' };
+  }
   const headers = {
     Authorization: 'Bearer ' + token,
     Accept: 'application/json',
     'Content-Type': 'application/json',
   };
+  // Billable Polar subscription states. `paused` bills nothing, and
+  // `canceled` / `incomplete_expired` are already dead.
+  const CANCELLABLE = new Set(['active', 'trialing', 'past_due', 'unpaid', 'incomplete']);
+  // Polar list endpoints page (default 10 per page, max 100). Follow
+  // pagination so a second customer for the same email, or an 11th
+  // subscription, is never missed.
+  async function listAll(url) {
+    const all = [];
+    let page = 1;
+    for (;;) {
+      const sep = url.includes('?') ? '&' : '?';
+      const res = await fetch(url + sep + 'limit=100&page=' + page, { headers });
+      if (!res.ok) return { ok: false, status: res.status };
+      const data = await res.json();
+      const items = Array.isArray(data.items) ? data.items : [];
+      all.push(...items);
+      const maxPage = data.pagination && Number(data.pagination.max_page);
+      if (!maxPage || page >= maxPage || items.length === 0) break;
+      page += 1;
+      if (page > 100) break; // safety valve — never loop forever
+    }
+    return { ok: true, items: all };
+  }
   try {
-    const custRes = await fetch(
-      'https://api.polar.sh/v1/customers/?email=' + encodeURIComponent(email),
-      { headers }
+    const customers = await listAll(
+      'https://api.polar.sh/v1/customers/?email=' + encodeURIComponent(email)
     );
-    if (!custRes.ok) {
-      return { outcome: 'failed', subscriptionIds: [], reason: 'customer lookup HTTP ' + custRes.status };
+    if (!customers.ok) {
+      return { outcome: 'failed', subscriptionIds: [], reason: 'customer lookup HTTP ' + customers.status };
     }
-    const custData = await custRes.json();
-    const items = custData.items || [];
-    const customer = Array.isArray(items) ? items[0] : null;
-    if (!customer || !customer.id) return { outcome: 'none', subscriptionIds: [] };
-    const subRes = await fetch(
-      'https://api.polar.sh/v1/subscriptions/?customer_id=' +
-        encodeURIComponent(customer.id) + '&limit=10',
-      { headers }
-    );
-    if (!subRes.ok) {
-      return { outcome: 'failed', subscriptionIds: [], reason: 'subscription lookup HTTP ' + subRes.status };
+    const live = [];
+    for (const customer of customers.items) {
+      if (!customer || !customer.id) continue;
+      const subs = await listAll(
+        'https://api.polar.sh/v1/subscriptions/?customer_id=' + encodeURIComponent(customer.id)
+      );
+      if (!subs.ok) {
+        return { outcome: 'failed', subscriptionIds: [], reason: 'subscription lookup HTTP ' + subs.status };
+      }
+      for (const s of subs.items) {
+        if (s && CANCELLABLE.has(s.status)) live.push(s);
+      }
     }
-    const subData = await subRes.json();
-    const subs = subData.items || [];
-    const live = subs.filter((s) => s.status === 'active' || s.status === 'trialing');
     if (live.length === 0) return { outcome: 'none', subscriptionIds: [] };
     const ids = live.map((s) => s.id);
     let cancelledAny = false;
@@ -764,6 +881,17 @@ async function polarCancelAtPeriodEnd(email) {
       );
       if (!updRes.ok) {
         return { outcome: 'failed', subscriptionIds: ids, reason: 'cancel HTTP ' + updRes.status + ' for ' + s.id };
+      }
+      // Verify the PATCH actually took: the returned subscription must
+      // carry cancel_at_period_end:true. A 200 with the flag still
+      // false means Polar refused the change silently.
+      let updBody = null;
+      try { updBody = await updRes.json(); } catch (e) { /* non-JSON body */ }
+      const confirmed =
+        (updBody && updBody.cancel_at_period_end === true) ||
+        (updBody && updBody.data && updBody.data.cancel_at_period_end === true);
+      if (!confirmed) {
+        return { outcome: 'failed', subscriptionIds: ids, reason: 'cancel not confirmed in PATCH response for ' + s.id };
       }
       cancelledAny = true;
     }
@@ -801,6 +929,8 @@ async function planForEmail(rawEmail) {
   let trialEndsAt = null;
   for (const r of readJsonlRecords('trial-requests.jsonl')) {
     if (String(r.email || '').trim().toLowerCase() !== email) continue;
+    // P1 §6: a blocked repeat signup never creates a trial window.
+    if (r.trialBlocked) continue;
     const start = new Date(r.at || '').getTime();
     if (isNaN(start)) continue;
     const end = start + 14 * 24 * 3600 * 1000;
@@ -931,6 +1061,26 @@ async function handleAuthDeleteAccount(req, res) {
     console.error('account deletion blocked: Polar cancel failed for ' + email + ': ' + (polar.reason || 'unknown'));
     return jsonRes(res, 502, { ok: false, error: 'polar_cancel_failed' });
   }
+  // P1 §15: a deleted account's stored QuickBooks/Square OAuth tokens
+  // must go with it (the P0 delete left them behind). Best-effort —
+  // a failure here never blocks the deletion; it is logged and noted
+  // in the team email so it can be cleaned up by hand.
+  let qbTokensDeleted = 0;
+  let sqTokensDeleted = 0;
+  try {
+    if (typeof quickbooksHandler !== 'undefined' && quickbooksHandler && typeof quickbooksHandler.deleteTokensForEmail === 'function') {
+      qbTokensDeleted = await quickbooksHandler.deleteTokensForEmail(email);
+    }
+  } catch (e) {
+    console.error('account deletion: QuickBooks token cleanup failed for ' + email + ': ' + e.message);
+  }
+  try {
+    if (typeof squareHandler !== 'undefined' && squareHandler && typeof squareHandler.deleteTokensForEmail === 'function') {
+      sqTokensDeleted = await squareHandler.deleteTokensForEmail(email);
+    }
+  } catch (e) {
+    console.error('account deletion: Square token cleanup failed for ' + email + ': ' + e.message);
+  }
   const polarNote = polar.outcome === 'end-of-period'
     ? 'Polar subscription(s) ' + polar.subscriptionIds.join(', ') + ' set to cancel at the end of the current billing period — no further charges.'
     : polar.outcome === 'already-cancelled'
@@ -943,7 +1093,7 @@ async function handleAuthDeleteAccount(req, res) {
   );
   fs.appendFile(
     path.join(__dirname, 'account-deletions.jsonl'),
-    JSON.stringify({ at, email, polarCancelled: polar.outcome, polarSubscriptionIds: polar.subscriptionIds }) + '\n',
+    JSON.stringify({ at, email, polarCancelled: polar.outcome, polarSubscriptionIds: polar.subscriptionIds, qbTokensDeleted, sqTokensDeleted }) + '\n',
     () => {}
   );
   otpStore.delete(email);
@@ -958,6 +1108,8 @@ async function handleAuthDeleteAccount(req, res) {
     'Pro access for this email has been removed on the server and the',
     'deletion logged.',
     polarNote,
+    'QuickBooks tokens removed: ' + qbTokensDeleted +
+      '; Square tokens removed: ' + sqTokensDeleted + '.',
   ].join('\n');
   let sent = await sendViaResend(TRIAL_TO, 'Wrenqo account deleted: ' + email, text);
   if (!sent) sent = await sendMailSmtp(TRIAL_TO, 'Wrenqo account deleted: ' + email, text);

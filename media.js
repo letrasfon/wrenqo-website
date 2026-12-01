@@ -2,22 +2,23 @@
 //
 // Job photos, signatures and voice notes uploaded from the app so the
 // owner can see a technician's media from another device / the web
-// dashboard. (Photos/voice/signatures never leave the device in the
-// app today; this endpoint is the server half of that gap.)
+// dashboard. Photos upload since v1.0.10; signatures and voice notes
+// since P1 §17 (they ride the same endpoint + the mediaUrls map on the
+// record).
 //
 //   POST /api/media/upload   { name, mime, data } (base64 JSON)
 //                           -> 200 { ok: true, id, url }
 //   GET  /api/media/:id      -> the file bytes (business-scoped)
 //
-// Images only (jpeg/png/webp), max 10 MB, magic-byte checked against
-// the claimed mime. Files live under MEDIA_DIR (default
-// ./media-uploads). Metadata goes to Postgres (media_files) when a
-// pool is given, otherwise to media-files.jsonl next to this module —
-// the same fail-safe split as the other modules: no DATABASE_URL
-// still works, an unwritable directory answers 503, a missing token
-// answers 401. No public access without a Bearer token, and a
-// business can only fetch its own files (in JSONL mode the uploader's
-// email is the scope).
+// Images (jpeg/png/webp) + voice-note audio (audio/mp4, .m4a), max
+// 10 MB, magic-byte checked against the claimed mime. Files live
+// under MEDIA_DIR (default ./media-uploads). Metadata goes to
+// Postgres (media_files) when a pool is given, otherwise to
+// media-files.jsonl next to this module — the same fail-safe split
+// as the other modules: no DATABASE_URL still works, an unwritable
+// directory answers 503, a missing token answers 401. No public
+// access without a Bearer token, and a business can only fetch its
+// own files (in JSONL mode the uploader's email is the scope).
 //
 // NOTE: on Railway the upload directory is the container's ephemeral
 // disk — files are lost on redeploy, exactly like the jsonl stores.
@@ -44,6 +45,10 @@ const ALLOWED_MIME = {
   'image/jpeg': { ext: '.jpg', magic: (b) => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
   'image/png': { ext: '.png', magic: (b) => b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a },
   'image/webp': { ext: '.webp', magic: (b) => b.length >= 12 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP' },
+  // P1 §17: voice-note recordings (.m4a from the app's record
+  // package). An .m4a is an MP4 container — the 'ftyp' box type sits
+  // at offset 4 in every MP4-family file.
+  'audio/mp4': { ext: '.m4a', magic: (b) => b.length >= 12 && b.toString('ascii', 4, 8) === 'ftyp' },
 };
 
 const MEDIA_SCHEMA_SQL = `
@@ -242,7 +247,7 @@ function registerMediaRoutes(ctx) {
     }
     const allowed = ALLOWED_MIME[mime];
     if (!allowed) {
-      return jsonRes(res, 400, { ok: false, error: 'only jpeg, png and webp images are accepted' });
+      return jsonRes(res, 400, { ok: false, error: 'only jpeg, png and webp images, and m4a voice notes, are accepted' });
     }
     if (!data || !/^[A-Za-z0-9+/]+={0,2}$/.test(data.replace(/\s+/g, ''))) {
       return jsonRes(res, 400, { ok: false, error: 'data must be base64' });
@@ -259,7 +264,7 @@ function registerMediaRoutes(ctx) {
     // Magic bytes must match the claimed mime — a renamed .exe (or any
     // other file) is rejected even if the client calls it image/png.
     if (!allowed.magic(buf)) {
-      return jsonRes(res, 400, { ok: false, error: 'file contents do not match the claimed image type' });
+      return jsonRes(res, 400, { ok: false, error: 'file contents do not match the claimed type' });
     }
     const id = crypto.randomUUID();
     const safeName = path.basename(name).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 100) || 'file';
