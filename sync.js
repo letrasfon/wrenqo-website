@@ -34,9 +34,12 @@
 //                         deleted }] } -> { ok, accepted, serverTime }
 //   GET  /api/sync/pull?since=<iso>    -> { ok, records, serverTime,
 //                                           hasMore }
-//   POST /api/team/invite              -> { ok, code, expiresAt }
-//                         (owner only)
+//   POST /api/team/invite { role? }    -> { ok, code, expiresAt, role }
+//                         (owner only; role is dispatcher|technician,
+//                         default technician — the server never issues
+//                         a second owner)
 //   POST /api/team/join   { code }     -> { ok, businessId, role }
+//                         (the role comes from the invite code)
 //
 // Tenancy rule (hard): a caller only ever touches the records of the
 // business they belong to. Business resolution: the caller's memberships
@@ -63,6 +66,12 @@ const SYNC_ENTITIES = new Set([
   // never synced (dropped as unknown entities). The generic push/pull
   // handlers apply to them; no per-entity special-casing touches them.
   'payments', 'job_costs',
+  // Phase C follow-up: the owner's per-role permission overrides (one
+  // record per role) and the team member list. Same generic push/pull
+  // handlers; the push additionally requires the caller to be the
+  // business owner for these two entities (a technician must never be
+  // able to grant themselves permissions — see handleSyncPush).
+  'role_permissions', 'team_members',
 ]);
 const MAX_PUSH_RECORDS = 500; // mirrors the Stage 2 MAX_SYNC_CHANGES
 const MAX_PULL_RECORDS = 5000;
@@ -268,14 +277,27 @@ async function handleSyncPush(req, res, pool, verifyToken) {
   // technician are skipped, not rejected, so the rest of the batch
   // still syncs and the app's queue drains normally.
   const isTechnician = biz.role === 'technician';
+  const isOwner = biz.role === 'owner';
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     let accepted = 0;
     let skippedDeletes = 0;
+    let skippedRoleRecords = 0;
     for (const rec of records) {
       if (isTechnician && rec.deleted) {
         skippedDeletes += 1;
+        continue;
+      }
+      // Team tables (Phase C follow-up): only the business owner may
+      // write role_permissions / team_members. A non-owner's records
+      // are skipped, not rejected — the rest of the batch still syncs
+      // and the app's queue drains normally. Without this, any
+      // technician with a modified client could grant themselves
+      // money permissions by pushing a forged override.
+      if ((rec.entity === 'role_permissions' ||
+           rec.entity === 'team_members') && !isOwner) {
+        skippedRoleRecords += 1;
         continue;
       }
       const out = await client.query(UPSERT_SQL, [
@@ -295,6 +317,7 @@ async function handleSyncPush(req, res, pool, verifyToken) {
       ok: true,
       accepted,
       skippedDeletes,
+      skippedRoleRecords,
       serverTime: new Date().toISOString(),
     });
   } catch (e) {
@@ -358,6 +381,15 @@ async function handleTeamInvite(req, res, pool, verifyToken) {
   if (biz.role !== 'owner') {
     return jsonRes(res, 403, { ok: false, error: 'only the business owner can invite' });
   }
+  // The role rides in the body; absent (old app) means technician.
+  // Only dispatcher/technician can be invited — a second owner is
+  // never issued.
+  const data = await readJsonBody(req, res, MAX_SMALL_BODY_BYTES);
+  if (data === null) return;
+  const role = String(data.role || 'technician').trim().toLowerCase();
+  if (role !== 'dispatcher' && role !== 'technician') {
+    return jsonRes(res, 400, { ok: false, error: 'role must be dispatcher or technician' });
+  }
   const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
   // Codes are the table's primary key; regenerate on the (very unlikely)
   // collision with an existing code.
@@ -365,11 +397,11 @@ async function handleTeamInvite(req, res, pool, verifyToken) {
     const code = generateInviteCode();
     try {
       await pool.query(
-        `INSERT INTO invite_codes (code, business_id, created_by, expires_at)
-         VALUES ($1, $2, $3, $4)`,
-        [code, biz.businessId, email, expiresAt.toISOString()]
+        `INSERT INTO invite_codes (code, business_id, created_by, expires_at, role)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [code, biz.businessId, email, expiresAt.toISOString(), role]
       );
-      return jsonRes(res, 200, { ok: true, code, expiresAt: expiresAt.toISOString() });
+      return jsonRes(res, 200, { ok: true, code, expiresAt: expiresAt.toISOString(), role });
     } catch (e) {
       if (!e || e.code !== '23505') throw e;
     }
@@ -390,7 +422,7 @@ async function handleTeamJoin(req, res, pool, verifyToken) {
   try {
     await client.query('BEGIN');
     const found = await client.query(
-      'SELECT code, business_id, expires_at, used_by FROM invite_codes WHERE code = $1 FOR UPDATE',
+      'SELECT code, business_id, expires_at, used_by, role FROM invite_codes WHERE code = $1 FOR UPDATE',
       [code]
     );
     if (!found.rows.length) {
@@ -416,14 +448,18 @@ async function handleTeamJoin(req, res, pool, verifyToken) {
       await client.query('ROLLBACK');
       return jsonRes(res, 400, { ok: false, error: 'invite code expired' });
     }
+    // The role comes from the invite code (dispatcher or technician);
+    // an old code made before the role column existed reads as
+    // technician via the column default.
+    const joinRole = invite.role === 'dispatcher' ? 'dispatcher' : 'technician';
     await client.query(
-      `INSERT INTO members (business_id, email, role) VALUES ($1, $2, 'technician')
+      `INSERT INTO members (business_id, email, role) VALUES ($1, $2, $3)
        ON CONFLICT (business_id, email) DO NOTHING`,
-      [invite.business_id, email]
+      [invite.business_id, email, joinRole]
     );
     await client.query('UPDATE invite_codes SET used_by = $2 WHERE code = $1', [code, email]);
     await client.query('COMMIT');
-    return jsonRes(res, 200, { ok: true, businessId: invite.business_id, role: 'technician' });
+    return jsonRes(res, 200, { ok: true, businessId: invite.business_id, role: joinRole });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;

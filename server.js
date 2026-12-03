@@ -1140,7 +1140,7 @@ CREATE TABLE IF NOT EXISTS businesses (
 CREATE TABLE IF NOT EXISTS members (
   business_id UUID NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
   email       TEXT NOT NULL,
-  role        TEXT NOT NULL CHECK (role IN ('owner', 'technician')),
+  role        TEXT NOT NULL CHECK (role IN ('owner', 'dispatcher', 'technician')),
   joined_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (business_id, email)
 );
@@ -1165,10 +1165,33 @@ CREATE TABLE IF NOT EXISTS invite_codes (
   created_by  TEXT NOT NULL,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
   expires_at  TIMESTAMPTZ NOT NULL,
-  used_by     TEXT
+  used_by     TEXT,
+  role        TEXT NOT NULL DEFAULT 'technician'
 );
 CREATE INDEX IF NOT EXISTS invite_codes_business_idx
   ON invite_codes (business_id, expires_at);
+-- Phase C follow-up (dispatcher roles): the live tables were created
+-- before the role column / dispatcher existed, so CREATE TABLE IF NOT
+-- EXISTS alone never changes them. Both statements below are
+-- idempotent and run on every server start (ensureSyncSchema).
+ALTER TABLE invite_codes ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'technician';
+DO $$
+DECLARE r record;
+BEGIN
+  -- Widen the members role check to include dispatcher: drop any check
+  -- constraint on members whose definition does not already allow it,
+  -- then (re)add the widened one.
+  FOR r IN
+    SELECT conname FROM pg_constraint
+    WHERE conrelid = 'members'::regclass AND contype = 'c'
+      AND pg_get_constraintdef(oid) NOT LIKE '%dispatcher%'
+  LOOP
+    EXECUTE 'ALTER TABLE members DROP CONSTRAINT ' || quote_ident(r.conname);
+  END LOOP;
+  ALTER TABLE members DROP CONSTRAINT IF EXISTS members_role_check;
+  ALTER TABLE members ADD CONSTRAINT members_role_check
+    CHECK (role IN ('owner', 'dispatcher', 'technician'));
+END $$;
 `;
 let syncSchemaPromise = null;
 function ensureSyncSchema(rawPool) {
