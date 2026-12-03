@@ -68,6 +68,13 @@ const COMMS_TYPES = {
     description: 'Sent when a job is finished.',
     defaultOn: false,
   },
+  // Phase E: automated review requests (email only — SMS needs
+  // Twilio, out of scope). One per job, after the owner's delay.
+  review_request: {
+    label: 'Review request',
+    description: 'Asks for a Google review after a job — once, after your delay.',
+    defaultOn: false,
+  },
   invoice_sent: {
     label: 'Invoice sent',
     description: 'Sent when an invoice is marked sent.',
@@ -456,6 +463,23 @@ function renderTemplate(type, variant, p) {
         ].join('\n'),
       };
     }
+    case 'review_request': {
+      return {
+        subject: `How did we do? — ${job}`,
+        text: [
+          `Hi ${name},`,
+          '',
+          `Thanks for choosing ${shop}. Your "${job}" job is done.`,
+          '',
+          'If you were happy with the work, please leave us a Google review — it helps other people find us:',
+          '',
+          p.reviewLink,
+          '',
+          'Thanks,',
+          shop,
+        ].join('\n'),
+      };
+    }
     case 'invoice_sent': {
       return {
         subject: `Invoice ${p.invoiceNumber} from ${shop}`,
@@ -529,6 +553,10 @@ function validatePayload(type, variant, d) {
     case 'job_completed':
       if (!needStr('jobTitle')) return 'jobTitle is required';
       break;
+    case 'review_request':
+      if (!needStr('jobTitle')) return 'jobTitle is required';
+      if (!needStr('reviewLink')) return 'reviewLink is required';
+      break;
     case 'invoice_sent':
       if (!needStr('invoiceNumber')) return 'invoiceNumber is required';
       if (!needInt('amountCents')) return 'amountCents is required';
@@ -571,6 +599,7 @@ function cleanPayload(d) {
     invoiceNumber: str('invoiceNumber'),
     dueDateLabel: str('dueDateLabel'),
     portalUrl: str('portalUrl'),
+    reviewLink: str('reviewLink'),
     amountCents: cents('amountCents'),
     balanceCents: cents('balanceCents'),
   };
@@ -817,4 +846,8 @@ module.exports = {
   isCommsRoute,
   sendBookingConfirmation,
   COMMS_TYPES,
+  // Exported for the node smoke test (test-review-request.js): the
+  // template and validation are pure functions of their inputs.
+  renderTemplate,
+  validatePayload,
 };
