@@ -1425,6 +1425,62 @@ if (squareModule) {
   }
 }
 
+// ------------------------------------------------------- customer comms (D1)
+// Automated customer emails (module ./comms.js): booking confirmation
+// (via booking.js), job reminders, on-my-way, job completed, invoice
+// sent, payment received, overdue reminder. Resend-first via the same
+// sendMail adapter as booking. Needs DATABASE_URL (dedupe + toggles +
+// send log live in Postgres); without it the comms paths answer 401 /
+// 503 and the app's triggers stay silent.
+let commsModule = null;
+try {
+  commsModule = require('./comms.js');
+} catch (e) {
+  console.error('comms module failed to load:', e.message);
+}
+let commsHandler = null;
+if (commsModule && process.env.DATABASE_URL) {
+  try {
+    const { Pool } = require('pg');
+    const rawCommsPool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      connectionTimeoutMillis: 10000,
+    });
+    rawCommsPool.on('error', (e) => console.error('comms pool idle error', e.message));
+    // sendMail adapter over this server's Resend-first / SMTP-fallback pair.
+    const sendMail = async ({ to, subject, text }) => {
+      let sent = await sendViaResend(to, subject, text);
+      if (!sent) sent = await sendMailSmtp(to, subject, text);
+      return sent;
+    };
+    commsHandler = commsModule.registerCommsRoutes({
+      pool: rawCommsPool,
+      verifyAuthToken,
+      sendMail,
+    });
+    console.log('Wrenqo customer comms enabled');
+    // Booking confirmations go through comms (owner toggle + one
+    // email per booking) instead of booking.js's inline send; if
+    // comms is unavailable the inline send stays as the fallback.
+    if (bookingModule && typeof bookingModule.setNotifyBookingAccepted === 'function') {
+      bookingModule.setNotifyBookingAccepted((booking) =>
+        commsModule.sendBookingConfirmation(rawCommsPool, sendMail, booking));
+    }
+  } catch (e) {
+    console.error('comms disabled (init failed):', e.message);
+    commsHandler = null;
+  }
+}
+
+// Comms paths when comms is not configured: same auth discipline as
+// the real routes (401 first), then an honest 503.
+function handleCommsUnavailable(req, res) {
+  const header = String(req.headers['authorization'] || '');
+  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  if (!verifyAuthToken(token)) return jsonRes(res, 401, { ok: false, error: 'invalid token' });
+  return jsonRes(res, 503, { ok: false, error: 'comms unavailable' });
+}
+
 const server = http.createServer(async (req, res) => {
   const urlPath = decodeURIComponent(req.url.split('?')[0]);
   // Cloud sync dispatch comes FIRST: the PAGE_PATHS check below 404s
@@ -1499,6 +1555,18 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       console.error('square dispatch error', e);
       if (!res.headersSent) return jsonRes(res, 503, { ok: false, error: 'square unavailable' });
+      return;
+    }
+  }
+  // Customer comms dispatch: /api/comms/*, before the static
+  // PAGE_PATHS check (which would 404 the POST paths).
+  if (commsModule && commsModule.isCommsRoute(req.method, urlPath)) {
+    if (!commsHandler) { handleCommsUnavailable(req, res); return; }
+    try {
+      if (await commsHandler(req, res, urlPath)) return;
+    } catch (e) {
+      console.error('comms dispatch error', e);
+      if (!res.headersSent) return jsonRes(res, 503, { ok: false, error: 'comms unavailable' });
       return;
     }
   }

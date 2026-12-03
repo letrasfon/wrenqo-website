@@ -541,7 +541,7 @@ async function handleRespond(req, res, db, sendMail, urlPath) {
   }
   const found = await db.query(
     `SELECT b.id, b.customer_name, b.email, b.service, b.trade, b.preferred_date,
-            s.shop_name AS shop_name
+            s.shop_name AS shop_name, s.email AS shop_email
      FROM booking_requests b
      LEFT JOIN booking_shops s ON s.code = b.code
      WHERE b.id = $1`,
@@ -553,25 +553,37 @@ async function handleRespond(req, res, db, sendMail, urlPath) {
   await db.query('UPDATE booking_requests SET status = $1 WHERE id = $2', [status, id]);
   const booking = found.rows[0];
   if (status === 'accepted' && booking.email) {
-    const text = [
-      'Hi ' + (booking.customer_name || 'there') + ',',
-      '',
-      'Good news — your booking request with ' +
-        (booking.shop_name || 'the business') + ' has been accepted.',
-      '',
-      'Service: ' + (booking.service || booking.trade || '-'),
-      'Preferred date: ' + (booking.preferred_date || '-'),
-      '',
-      'The business will be in touch to confirm the time.',
-      '',
-      'Thanks,',
-      'The Wrenqo team',
-    ].join('\n');
-    try {
-      const sent = await sendMail({ to: booking.email, subject: 'Your booking is accepted', text });
-      if (!sent) console.error('booking confirmation mail failed for', booking.id);
-    } catch (e) {
-      console.error('booking confirmation mail error', e);
+    // Phase D (D1): the confirmation goes through comms.js (owner
+    // toggle + one-email-per-booking dedupe) when server.js wired a
+    // notifier. Without one, the inline send below stays as the
+    // fallback, so booking works standalone.
+    if (notifyBookingAccepted) {
+      try {
+        await notifyBookingAccepted(booking);
+      } catch (e) {
+        console.error('booking confirmation notify error', e);
+      }
+    } else {
+      const text = [
+        'Hi ' + (booking.customer_name || 'there') + ',',
+        '',
+        'Good news — your booking request with ' +
+          (booking.shop_name || 'the business') + ' has been accepted.',
+        '',
+        'Service: ' + (booking.service || booking.trade || '-'),
+        'Preferred date: ' + (booking.preferred_date || '-'),
+        '',
+        'The business will be in touch to confirm the time.',
+        '',
+        'Thanks,',
+        'The Wrenqo team',
+      ].join('\n');
+      try {
+        const sent = await sendMail({ to: booking.email, subject: 'Your booking is accepted', text });
+        if (!sent) console.error('booking confirmation mail failed for', booking.id);
+      } catch (e) {
+        console.error('booking confirmation mail error', e);
+      }
     }
   }
   return jsonRes(res, 200, { ok: true });
@@ -620,4 +632,14 @@ function registerBookingRoutes(ctx) {
   };
 }
 
-module.exports = { registerBookingRoutes, isBookingRoute, handleBookingUnavailable };
+// Phase D (D1): booking confirmations go through comms.js (owner
+// toggle + one-email-per-booking dedupe) when server.js wires a
+// notifier via setNotifyBookingAccepted. Without one, handleRespond
+// keeps its inline send, so booking works standalone.
+let notifyBookingAccepted = null;
+
+function setNotifyBookingAccepted(fn) {
+  notifyBookingAccepted = typeof fn === 'function' ? fn : null;
+}
+
+module.exports = { registerBookingRoutes, isBookingRoute, handleBookingUnavailable, setNotifyBookingAccepted };
