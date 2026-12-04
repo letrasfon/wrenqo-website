@@ -83,6 +83,10 @@ const SYNC_ENTITIES = new Set([
   // the team tables — a technician must never be able to switch
   // portal approvals on for themselves.
   'portal_settings',
+  // Phase L (M29): manual time entries. Same generic push/pull
+  // handlers; any team member may push one (a time entry is a work
+  // record, not a permission — the app gates who may approve them).
+  'time_entries',
 ]);
 const MAX_PUSH_RECORDS = 500; // mirrors the Stage 2 MAX_SYNC_CHANGES
 const MAX_PULL_RECORDS = 5000;
