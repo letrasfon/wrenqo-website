@@ -72,6 +72,11 @@ const SYNC_ENTITIES = new Set([
   // business owner for these two entities (a technician must never be
   // able to grant themselves permissions — see handleSyncPush).
   'role_permissions', 'team_members',
+  // Phase F2 (M36): job templates. Same generic push/pull handlers;
+  // any team member may push one (a template is only a preset — the
+  // app gates creating them to managePriceBook, owner-only by
+  // default — and the pull applies them like any other row).
+  'job_templates',
 ]);
 const MAX_PUSH_RECORDS = 500; // mirrors the Stage 2 MAX_SYNC_CHANGES
 const MAX_PULL_RECORDS = 5000;
