@@ -1583,6 +1583,12 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(301, { Location: '/blog/same-day-invoicing' });
     return res.end();
   }
+  // 301: /pricing was never a real route — the pricing page lives at
+  // /field-service-software-pricing (HOLE #1, fixed 4 Dec 2026).
+  if (req.method === 'GET' && urlPath === '/pricing') {
+    res.writeHead(301, { Location: '/field-service-software-pricing' });
+    return res.end();
+  }
   if (req.method === 'GET' && urlPath !== '/sitemap.xml' && urlPath !== '/robots.txt' && !STATIC_FILES.has(urlPath) && !PAGE_PATHS.has(urlPath)) {
     res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end('<!doctype html><html><head><title>Page not found — Wrenqo</title><meta name="robots" content="noindex, follow"></head><body><h1>Page not found</h1><p>Sorry, this page does not exist. <a href="/">Go to the Wrenqo home page</a>.</p></body></html>');
