@@ -90,11 +90,26 @@ const COMMS_TYPES = {
     description: 'Sent once when an invoice goes overdue.',
     defaultOn: false,
   },
+  // Phase P: a nudge when a sent quote gets no reply after the
+  // owner's delay (default 3 days). One per quote, ever — the
+  // UNIQUE key on comms_log enforces it. Owner-only to trigger:
+  // a quote is the owner's price.
+  quote_follow_up: {
+    label: 'Quote follow-up',
+    description: 'A nudge when a sent quote gets no reply after your delay.',
+    defaultOn: false,
+  },
 };
 
 // Variants: only job_reminder has any. Anything else must use ''.
 const TYPE_VARIANTS = {
   job_reminder: new Set(['day_before', 'morning_of']),
+  // Phase G follow-up: repeat overdue reminders are distinct sends.
+  // The first uses variant '' (as before); "remind again" uses
+  // reminder_2, reminder_3, ... — the server dedupes on (business,
+  // type, ref, variant), so without these a second reminder could
+  // never go out. A RegExp (not a Set) because the count is open-ended.
+  overdue_reminder: /^reminder_[0-9]+$/,
 };
 
 // Money emails are owner-only to trigger (matches the app: marking
@@ -103,6 +118,8 @@ const MONEY_TYPES = new Set([
   'invoice_sent',
   'payment_received',
   'overdue_reminder',
+  // Phase P: a quote follow-up is about the owner's price.
+  'quote_follow_up',
 ]);
 
 const COMMS_SCHEMA_SQL = `
@@ -532,6 +549,24 @@ function renderTemplate(type, variant, p) {
         ].join('\n'),
       };
     }
+    case 'quote_follow_up': {
+      return {
+        subject: `Still thinking it over? — ${p.quoteTitle}`,
+        text: [
+          `Hi ${name},`,
+          '',
+          `A quick check-in from ${shop} — we sent you a quote for ` +
+            `"${p.quoteTitle}"${p.amountCents > 0 ? `, ${money(p.amountCents)} in total` : ''}` +
+            `${p.validUntilLabel ? `, valid until ${p.validUntilLabel}` : ''}.`,
+          '',
+          'No rush — but if you have any questions about the price or ' +
+            'the work, just reply to this email and we will talk it through.',
+          portalLine(p.portalUrl, 'your quote'),
+          'Thanks,',
+          shop,
+        ].join('\n'),
+      };
+    }
     default:
       return null;
   }
@@ -556,6 +591,10 @@ function validatePayload(type, variant, d) {
     case 'review_request':
       if (!needStr('jobTitle')) return 'jobTitle is required';
       if (!needStr('reviewLink')) return 'reviewLink is required';
+      break;
+    case 'quote_follow_up':
+      if (!needStr('quoteTitle')) return 'quoteTitle is required';
+      if (!needInt('amountCents')) return 'amountCents is required';
       break;
     case 'invoice_sent':
       if (!needStr('invoiceNumber')) return 'invoiceNumber is required';
@@ -592,6 +631,8 @@ function cleanPayload(d) {
     customerName: str('customerName'),
     shopName: str('shopName'),
     jobTitle: str('jobTitle'),
+    quoteTitle: str('quoteTitle'),
+    validUntilLabel: str('validUntilLabel'),
     jobDateLabel: str('jobDateLabel'),
     jobTimeLabel: str('jobTimeLabel'),
     jobAddress: str('jobAddress'),
@@ -656,8 +697,13 @@ async function handleCommsSend(req, res, pool, verifyToken, sendMail) {
     });
   }
   const variant = String(data.variant || '').trim();
-  const allowed = TYPE_VARIANTS[type] || new Set(['']);
-  if (!allowed.has(variant)) {
+  const allowed = TYPE_VARIANTS[type];
+  const variantOk = allowed instanceof RegExp
+    ? variant === '' || allowed.test(variant)
+    : allowed
+      ? allowed.has(variant)
+      : variant === '';
+  if (!variantOk) {
     return jsonRes(res, 400, { ok: false, error: 'invalid variant for this type' });
   }
   const refId = String(data.refId || '').trim();
