@@ -77,6 +77,12 @@ const SYNC_ENTITIES = new Set([
   // app gates creating them to managePriceBook, owner-only by
   // default — and the pull applies them like any other row).
   'job_templates',
+  // Phase J1 (M27): the portal quote-approval toggle (one record,
+  // id 'portal-settings'). Same generic push/pull handlers; the push
+  // additionally requires the caller to be the business owner, like
+  // the team tables — a technician must never be able to switch
+  // portal approvals on for themselves.
+  'portal_settings',
 ]);
 const MAX_PUSH_RECORDS = 500; // mirrors the Stage 2 MAX_SYNC_CHANGES
 const MAX_PULL_RECORDS = 5000;
@@ -294,14 +300,16 @@ async function handleSyncPush(req, res, pool, verifyToken) {
         skippedDeletes += 1;
         continue;
       }
-      // Team tables (Phase C follow-up): only the business owner may
-      // write role_permissions / team_members. A non-owner's records
-      // are skipped, not rejected — the rest of the batch still syncs
+      // Team tables (Phase C follow-up) + portal toggle (Phase J1):
+      // only the business owner may write role_permissions /
+      // team_members / portal_settings. A non-owner's records are
+      // skipped, not rejected — the rest of the batch still syncs
       // and the app's queue drains normally. Without this, any
       // technician with a modified client could grant themselves
       // money permissions by pushing a forged override.
       if ((rec.entity === 'role_permissions' ||
-           rec.entity === 'team_members') && !isOwner) {
+           rec.entity === 'team_members' ||
+           rec.entity === 'portal_settings') && !isOwner) {
         skippedRoleRecords += 1;
         continue;
       }

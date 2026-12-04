@@ -1318,9 +1318,19 @@ if (portalModule && process.env.DATABASE_URL) {
       connectionTimeoutMillis: 10000,
     });
     rawPortalPool.on('error', (e) => console.error('portal pool idle error', e.message));
+    // Phase J1: the portal's "email me my link" path needs the same
+    // Resend-first / SMTP-fallback sender the booking module uses —
+    // defined here (same 3-line adapter) so the portal module can
+    // stay fail-safe without it when mail is not configured.
+    const sendPortalMail = async ({ to, subject, text }) => {
+      let sent = await sendViaResend(to, subject, text);
+      if (!sent) sent = await sendMailSmtp(to, subject, text);
+      return sent;
+    };
     portalHandler = portalModule.registerPortalRoutes({
       pool: rawPortalPool,
       verifyAuthToken,
+      sendMail: sendPortalMail,
     });
     console.log('Wrenqo portal + dashboard enabled');
   } catch (e) {

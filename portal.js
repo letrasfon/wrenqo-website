@@ -1,14 +1,20 @@
 // Wrenqo customer portal + owner web dashboard — server module
 // (Postgres-backed).
 //
-// Two read-only web views over the data the app already syncs
+// Two web views over the data the app already syncs
 // (sync_records, written by ./sync.js):
 //
 //   Customer portal — the shop gives one customer a private link,
-//   /portal/<code>. The customer sees their own jobs and invoices
-//   (with balances) — nothing else, no sign-in, the unguessable code
-//   is the key, exactly like the booking page. The app registers the
-//   code per customer (POST /api/portal/register).
+//   /portal/<code>. The customer sees their own jobs, invoices
+//   (with balances), payment history and quotes — nothing else, no
+//   sign-in, the unguessable code is the key, exactly like the booking
+//   page. The app registers the code per customer (POST
+//   /api/portal/register). Phase J1: a customer can approve or decline
+//   a SENT quote from the portal (POST /api/portal/quote-decision);
+//   the decision is written back onto the quote's sync record, so the
+//   app sees it on the next pull. A customer who lost their link can
+//   ask for it by email (POST /api/portal/request-link) — the answer
+//   is the same whether or not a portal exists for that email.
 //
 //   Owner dashboard — /dashboard. The owner signs in with the same
 //   email one-time code as the app (/api/auth/*) and sees the whole
@@ -99,6 +105,166 @@ function isDbFailure(err) {
   );
 }
 
+// ------------------------------------------------------- pure helpers (J1)
+//
+// These are exported for the node smoke test (portal_smoke_test.js) —
+// they carry no I/O, so the decision rules can be checked without a
+// database.
+
+/// Rolling-window per-IP limiter, same shape as the OTP limiter in
+/// server.js (30/hour there). The portal link endpoint is stricter —
+/// 10/hour — because it sends email to a customer inbox.
+function createCountLimiter(maxPerHour) {
+  const hits = new Map();
+  return function allowed(req) {
+    const forwarded = String((req.headers && req.headers['x-forwarded-for']) || '')
+      .split(',')[0]
+      .trim();
+    const ip = forwarded || String((req.socket && req.socket.remoteAddress) || 'unknown');
+    const now = Date.now();
+    const recent = (hits.get(ip) || []).filter((t) => now - t < 3600000);
+    if (recent.length >= maxPerHour) {
+      hits.set(ip, recent);
+      return false;
+    }
+    recent.push(now);
+    hits.set(ip, recent);
+    return true;
+  };
+}
+
+/// The note a customer leaves when declining a quote in the portal.
+/// Trimmed and capped at 500 characters — the app enforces the same
+/// cap (Quote.cleanDecisionNote), so a long note can never desync the
+/// two sides.
+function cleanDecisionNote(note) {
+  const trimmed = String(note || '').trim();
+  if (trimmed.length <= 500) return trimmed;
+  return trimmed.substring(0, 500);
+}
+
+/// Validates a portal quote decision BEFORE any write. Returns
+/// {ok:true, note} or {ok:false, error} where error is one of:
+/// 'approvals_off' (owner turned portal approvals off — caller maps to
+/// 403), 'already_decided' (quote is not 'sent' any more — caller maps
+/// to a 200 idempotent answer carrying currentStatus), 'bad_decision'
+/// (decision is not 'accepted'/'declined' — caller maps to 400).
+function validateQuoteDecision({ status, decision, approvalsEnabled, note }) {
+  if (!approvalsEnabled) return { ok: false, error: 'approvals_off' };
+  if (decision !== 'accepted' && decision !== 'declined') {
+    return { ok: false, error: 'bad_decision' };
+  }
+  if (status !== 'sent') {
+    return { ok: false, error: 'already_decided', currentStatus: status };
+  }
+  return {
+    ok: true,
+    note: decision === 'declined' ? cleanDecisionNote(note) : '',
+  };
+}
+
+/// The amount the customer pays for a quote — mirrors Quote.totalCents
+/// in the app: with price tiers, the selected tier's amount (first tier
+/// when none is picked); without tiers, the line-item sum.
+function quoteTotalCents(data) {
+  const tiers = parseItems(data.tiersJson);
+  if (tiers.length) {
+    const selected =
+      tiers.find((t) => String(t.id || '') === String(data.selectedTierId || '')) ||
+      tiers[0];
+    return parseInt(selected.amountCents, 10) || 0;
+  }
+  return parseItems(data.items).reduce(
+    (sum, li) => sum + (parseInt(li && li.priceCents, 10) || 0),
+    0,
+  );
+}
+
+/// Quotes for one customer, as the portal shows them. Drafts are left
+/// out — a quote the shop has not sent is not the customer's business
+/// yet. The selected tier's name rides along so the page can say which
+/// price option the total is.
+function shapeQuotes(records) {
+  return records
+    .filter((q) => ['sent', 'accepted', 'declined'].includes(String(q.status || '')))
+    .map((q) => {
+      const tiers = parseItems(q.tiersJson);
+      const selected =
+        tiers.length === 0
+          ? null
+          : tiers.find((t) => String(t.id || '') === String(q.selectedTierId || '')) ||
+            tiers[0];
+      return {
+        id: String(q.id || ''),
+        title: q.title || '',
+        status: q.status || '',
+        totalCents: quoteTotalCents(q),
+        tierName: selected ? selected.name || '' : '',
+        createdAt: q.createdAt || null,
+        validUntil: q.validUntil || null,
+        items: parseItems(q.items).map((li) => ({
+          description: li.description || '',
+          priceCents: parseInt(li && li.priceCents, 10) || 0,
+        })),
+        declineNote: q.declineNote || '',
+        decidedAt: q.decidedAt || null,
+      };
+    })
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+}
+
+/// Payment history for one customer: their payments, newest first, with
+/// the invoice number each one belongs to.
+function shapePayments(records, invoices) {
+  const numberById = new Map();
+  for (const inv of invoices || []) {
+    numberById.set(String(inv.id || ''), inv.number || '');
+  }
+  return records
+    .filter((p) => numberById.has(String(p.invoiceId || '')))
+    .map((p) => ({
+      id: String(p.id || ''),
+      invoiceNumber: numberById.get(String(p.invoiceId || '')) || '',
+      amountCents: parseInt(p.amountCents, 10) || 0,
+      method: p.method || '',
+      createdAt: p.createdAt || null,
+    }))
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+    .slice(0, 50);
+}
+
+/// Whether this shop lets customers approve quotes in the portal.
+/// Read off the newest 'portal_settings' sync record; missing or
+/// malformed data means approvals stay ON — the shop must explicitly
+/// turn them off, and a bad record must never lock customers out.
+function portalApprovalsEnabled(records) {
+  let latest = null;
+  for (const r of records || []) {
+    if (!latest || String(r.updatedAt || '') > String(latest.updatedAt || '')) {
+      latest = r;
+    }
+  }
+  if (!latest) return true;
+  const raw = latest.approvalsEnabled;
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw !== 0;
+  return true;
+}
+
+// Server-side write-back for a portal decision: the same LWW upsert
+// sync.js uses, so the app pulls the decided quote like any other
+// sync change. The WHERE clause keeps a newer owner edit from being
+// clobbered — rowCount 0 means "read again and retry once".
+const QUOTE_DECISION_UPSERT_SQL = `
+  INSERT INTO sync_records (business_id, entity, record_id, data, updated_at, deleted)
+  VALUES ($1, 'quotes', $2, $3, $4, false)
+  ON CONFLICT (business_id, entity, record_id) DO UPDATE
+    SET data = EXCLUDED.data,
+        updated_at = EXCLUDED.updated_at,
+        deleted = EXCLUDED.deleted,
+        received_at = now()
+    WHERE EXCLUDED.updated_at > sync_records.updated_at`;
+
 // ------------------------------------------------------------- lazy schema
 
 function schemaFirstPool(rawPool) {
@@ -128,6 +294,20 @@ function parseItems(raw) {
     return Array.isArray(arr) ? arr : [];
   } catch (e) {
     return [];
+  }
+}
+
+// A sync record's data as an object (pg usually hands back the parsed
+// JSONB value already; a text column would hand back a string).
+function asObject(raw) {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  try {
+    const parsed = JSON.parse(String(raw || '{}'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : {};
+  } catch (e) {
+    return {};
   }
 }
 
@@ -241,13 +421,29 @@ function portalPage(code, shopName) {
 </div></header>
 <div class="wrap">
   <div id="content"><div class="card"><p class="muted">Loading your information…</p></div></div>
-  <footer>Powered by Wrenqo · This page only shows your own jobs and invoices.</footer>
+  <footer>Powered by Wrenqo · This page only shows your own jobs, invoices and quotes.<br><a href="/portal">Lost your portal link? Get it by email</a></footer>
 </div>
 <script>
   var CODE = ${JSON.stringify(code)};
+  function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+  function showDecline(id) { var el = document.getElementById('decline-' + id); if (el) el.style.display = 'block'; }
+  function decideQuote(id, decision) {
+    var errEl = document.getElementById('err-' + id);
+    if (errEl) errEl.textContent = '';
+    var noteEl = document.getElementById('note-' + id);
+    var note = noteEl ? noteEl.value : '';
+    fetch('/api/portal/quote-decision', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({code: CODE, quoteId: id, decision: decision, note: note})})
+      .then(function(r) { return r.json(); })
+      .then(function(d) {
+        if (!d.ok) { if (errEl) errEl.textContent = d.error || 'Could not save your decision.'; return; }
+        // Reload the portal data so the quote shows its new status.
+        location.reload();
+      })
+      .catch(function() { if (errEl) errEl.textContent = 'Network error — try again.'; });
+  }
   function cents(c) { return '$' + (c / 100).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
   function dateStr(s) { if (!s) return ''; var d = new Date(s); return isNaN(d) ? '' : d.toLocaleDateString('en-US', {weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'}); }
-  function statusLabel(s) { return ({scheduled: 'Scheduled', in_progress: 'In progress', completed: 'Finished', invoiced: 'Invoiced', paid: 'Paid', draft: 'Draft', sent: 'Sent', partial: 'Partially paid', overdue: 'Overdue'})[s] || s; }
+  function statusLabel(s) { return ({scheduled: 'Scheduled', in_progress: 'In progress', completed: 'Finished', invoiced: 'Invoiced', paid: 'Paid', draft: 'Draft', sent: 'Sent', accepted: 'Accepted', declined: 'Declined', partial: 'Partially paid', overdue: 'Overdue'})[s] || s; }
   fetch('/api/portal/data?code=' + encodeURIComponent(CODE))
     .then(function(r) { return r.json(); })
     .then(function(d) {
@@ -267,6 +463,33 @@ function portalPage(code, shopName) {
           (inv.balanceCents > 0 ? '<div class="due">Balance ' + cents(inv.balanceCents) + '</div>' : '<div class="ok">Paid in full</div>') + '</div></div>';
       });
       html += '</div>';
+      html += '<div class="card"><h2>Your quotes</h2>';
+      if (!d.quotes || !d.quotes.length) html += '<p class="muted">No quotes yet.</p>';
+      (d.quotes || []).forEach(function(q) {
+        html += '<div class="row"><div><div>' + esc(q.title) + (q.tierName ? ' · ' + esc(q.tierName) : '') + '</div><div class="muted">' + statusLabel(q.status) + (q.validUntil ? ' · Valid until ' + dateStr(q.validUntil) : '') + '</div>';
+        if (q.items && q.items.length) {
+          html += '<div class="muted">' + q.items.map(function(li) { return esc(li.description) + ' — ' + cents(li.priceCents); }).join('<br>') + '</div>';
+        }
+        if (q.status === 'declined' && q.declineNote) html += '<div class="muted">Your note: ' + esc(q.declineNote) + '</div>';
+        html += '</div><div style="text-align:right"><div class="amt">' + cents(q.totalCents) + '</div></div></div>';
+        if (q.status === 'sent' && d.approvalsEnabled) {
+          html += '<div id="decide-' + esc(q.id) + '"><button onclick="decideQuote(\'' + esc(q.id) + '\', \'accepted\')">Approve this quote</button>' +
+            '<button class="secondary" onclick="showDecline(\'' + esc(q.id) + '\')">Decline</button>' +
+            '<div id="decline-' + esc(q.id) + '" style="display:none; margin-top:10px"><input id="note-' + esc(q.id) + '" placeholder="A short note for your shop (optional)" maxlength="500">' +
+            '<button class="secondary" onclick="decideQuote(\'' + esc(q.id) + '\', \'declined\')">Send decline</button></div>' +
+            '<p class="err" id="err-' + esc(q.id) + '"></p></div>';
+        }
+      });
+      html += '</div>';
+      if ((d.quotes || []).some(function(q) { return q.status === 'sent'; }) && !d.approvalsEnabled) {
+        html += '<div class="card"><p class="muted">Your shop handles quote approvals directly — call or email them to accept a quote.</p></div>';
+      }
+      html += '<div class="card"><h2>Payment history</h2>';
+      if (!d.payments || !d.payments.length) html += '<p class="muted">No payments on record yet.</p>';
+      (d.payments || []).forEach(function(p) {
+        html += '<div class="row"><div><div>Invoice ' + esc(p.invoiceNumber) + '</div><div class="muted">' + dateStr(p.createdAt) + (p.method ? ' · ' + esc(p.method) : '') + '</div></div><div class="amt ok">' + cents(p.amountCents) + '</div></div>';
+      });
+      html += '</div>';
       if (d.totalBalanceCents > 0) html += '<div class="card"><h2>Total balance due: ' + cents(d.totalBalanceCents) + '</h2><p class="muted">Questions about a job or an invoice? Contact ' + (d.shopName || 'your shop') + ' directly.</p></div>';
       el.innerHTML = html;
     })
@@ -275,6 +498,41 @@ function portalPage(code, shopName) {
     });
 </script>`;
   return pageShell('Customer portal', inner);
+}
+
+function requestLinkPage() {
+  const inner = `
+<header><div class="wrap">
+  <div class="brand">Wrenqo customer portal</div>
+  <h1>Get your portal link</h1>
+  <p>Enter the email address you gave your shop — we'll email you your private portal link.</p>
+</div></header>
+<div class="wrap">
+  <div class="card">
+    <h2>Your email</h2>
+    <input id="email" type="email" placeholder="you@example.com" autocomplete="email">
+    <button id="send">Email me my link</button>
+    <p class="err" id="err"></p>
+    <p class="muted" id="done" style="display:none">Done — if a portal exists for that email, the link is on its way. Check your inbox (and spam folder). If nothing arrives, ask your shop to check the email they have for you.</p>
+  </div>
+  <footer>Powered by Wrenqo · Your portal link is private — please don't share it.</footer>
+</div>
+<script>
+  document.getElementById('send').onclick = function() {
+    var email = document.getElementById('email').value.trim();
+    var errEl = document.getElementById('err');
+    errEl.textContent = '';
+    if (!email) { errEl.textContent = 'Enter your email first.'; return; }
+    fetch('/api/portal/request-link', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({email: email})})
+      .then(function(r) { return r.json(); })
+      .then(function(d) {
+        if (!d.ok) { errEl.textContent = d.error || 'Could not send the link.'; return; }
+        document.getElementById('done').style.display = 'block';
+      })
+      .catch(function() { errEl.textContent = 'Network error — try again.'; });
+  };
+</script>`;
+  return pageShell('Get your portal link', inner);
 }
 
 function dashboardPage() {
@@ -387,6 +645,10 @@ function unavailablePage(what) {
 function isPortalRoute(method, urlPath) {
   if (method === 'POST' && urlPath === '/api/portal/register') return true;
   if (method === 'GET' && urlPath === '/api/portal/data') return true;
+  // Phase J1: portal quote decisions + "email me my link".
+  if (method === 'POST' && urlPath === '/api/portal/quote-decision') return true;
+  if (method === 'POST' && urlPath === '/api/portal/request-link') return true;
+  if (method === 'GET' && urlPath === '/portal') return true;
   if (method === 'GET' && urlPath.startsWith('/portal/')) return true;
   if (method === 'GET' && urlPath === '/dashboard') return true;
   if (method === 'GET' && urlPath === '/api/dashboard/data') return true;
@@ -409,6 +671,17 @@ function registerPortalRoutes(ctx) {
   }
   const pool = schemaFirstPool(ctx.pool);
   const verifyAuthToken = ctx.verifyAuthToken;
+  // Phase J1: optional mail sender (server.js passes its Resend-first
+  // adapter). Without it, request-link still answers {ok:true} — the
+  // endpoint never leaks whether a portal exists, and a missing mailer
+  // must not turn the page into an error.
+  const sendMail = typeof ctx.sendMail === 'function' ? ctx.sendMail : null;
+  // Request-link abuse guards: 10 requests per IP per hour, plus one
+  // link email per address per 60 seconds — the per-address cooldown
+  // only counts when a link actually exists, so an attacker can never
+  // block a real customer's requests by asking for their address first.
+  const portalLinkIpAllowed = createCountLimiter(10);
+  const portalLinkSentAt = new Map();
 
   async function businessIdForEmail(email) {
     try {
@@ -483,6 +756,9 @@ function registerPortalRoutes(ctx) {
         const link = rows[0];
         let jobs = [];
         let invoices = [];
+        let quotes = [];
+        let payments = [];
+        let approvalsEnabled = true;
         if (link.business_id) {
           const records = await loadBusinessRecords(pool, link.business_id);
           jobs = shapeJobs(
@@ -490,11 +766,21 @@ function registerPortalRoutes(ctx) {
               (j) => String(j.customerId || '') === link.customer_id,
             ),
           );
-          invoices = shapeInvoices(
-            (records.get('invoices') || []).filter(
-              (i) => String(i.customerId || '') === link.customer_id,
+          const customerInvoices = (records.get('invoices') || []).filter(
+            (i) => String(i.customerId || '') === link.customer_id,
+          );
+          invoices = shapeInvoices(customerInvoices, records.get('payments') || []);
+          quotes = shapeQuotes(
+            (records.get('quotes') || []).filter(
+              (q) => String(q.customerId || '') === link.customer_id,
             ),
+          );
+          payments = shapePayments(
             records.get('payments') || [],
+            customerInvoices,
+          );
+          approvalsEnabled = portalApprovalsEnabled(
+            records.get('portal_settings') || [],
           );
         }
         jsonRes(res, 200, {
@@ -503,6 +789,9 @@ function registerPortalRoutes(ctx) {
           customerName: link.customer_name,
           jobs,
           invoices,
+          quotes,
+          payments,
+          approvalsEnabled,
           totalBalanceCents: invoices.reduce((s, i) => s + i.balanceCents, 0),
         });
       } catch (e) {
@@ -513,6 +802,181 @@ function registerPortalRoutes(ctx) {
           jsonRes(res, 500, { ok: false, error: 'could not load portal' });
         }
       }
+      return true;
+    }
+
+    // -- portal quote decision (Phase J1) ---------------------------------
+    // A customer approves or declines a SENT quote from their portal
+    // link. The code + quote id are validated together against the
+    // shop's synced records, the decision is written back onto the
+    // quote's sync record (LWW upsert), and the app picks it up on the
+    // next pull. Re-deciding an already-decided quote returns the
+    // stored decision instead of flipping it again.
+    if (req.method === 'POST' && urlPath === '/api/portal/quote-decision') {
+      const body = await readJsonBody(req, res);
+      if (!body) return true;
+      const code = String(body.code || '').trim();
+      const quoteId = String(body.quoteId || '').trim();
+      const decision = String(body.decision || '').trim();
+      if (!code || !quoteId || !decision) {
+        jsonRes(res, 400, {
+          ok: false,
+          error: 'code, quoteId and decision are required',
+        });
+        return true;
+      }
+      try {
+        const { rows } = await pool.query(
+          'SELECT * FROM portal_links WHERE code = $1',
+          [code],
+        );
+        if (!rows.length || !rows[0].business_id) {
+          jsonRes(res, 404, { ok: false, error: 'This quote is not available.' });
+          return true;
+        }
+        const link = rows[0];
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const records = await loadBusinessRecords(pool, link.business_id);
+          const enabled = portalApprovalsEnabled(
+            records.get('portal_settings') || [],
+          );
+          const quote = (records.get('quotes') || [])
+            .map(asObject)
+            .find(
+              (q) =>
+                String(q.id || '') === quoteId &&
+                String(q.customerId || '') === link.customer_id,
+            );
+          if (!quote) {
+            jsonRes(res, 404, { ok: false, error: 'This quote is not available.' });
+            return true;
+          }
+          const check = validateQuoteDecision({
+            status: String(quote.status || ''),
+            decision,
+            approvalsEnabled: enabled,
+            note: body.note,
+          });
+          if (!check.ok && check.error === 'already_decided') {
+            jsonRes(res, 200, {
+              ok: true,
+              status: check.currentStatus,
+              alreadyDecided: true,
+              quoteId,
+            });
+            return true;
+          }
+          if (!check.ok && check.error === 'approvals_off') {
+            jsonRes(res, 403, {
+              ok: false,
+              error:
+                'Quote approvals are turned off for this shop. Please contact the shop directly.',
+            });
+            return true;
+          }
+          if (!check.ok) {
+            jsonRes(res, 400, {
+              ok: false,
+              error: 'decision must be accepted or declined',
+            });
+            return true;
+          }
+          const now = new Date().toISOString();
+          const next = {
+            ...quote,
+            status: decision,
+            declineNote: check.note,
+            decidedVia: 'portal',
+            decidedAt: now,
+            updatedAt: now,
+          };
+          const out = await pool.query(QUOTE_DECISION_UPSERT_SQL, [
+            link.business_id,
+            quoteId,
+            JSON.stringify(next),
+            now,
+          ]);
+          if (out.rowCount > 0 || attempt === 1) {
+            jsonRes(res, 200, { ok: true, status: decision, quoteId });
+            return true;
+          }
+          // rowCount 0: a newer owner edit landed between the read and
+          // the write — read again and retry once with a fresh timestamp.
+        }
+        jsonRes(res, 409, {
+          ok: false,
+          error: 'This quote changed just now — please refresh and try again.',
+        });
+      } catch (e) {
+        if (isDbFailure(e)) {
+          jsonRes(res, 503, { ok: false, error: 'portal unavailable' });
+        } else {
+          console.error('portal quote-decision error', e.message);
+          jsonRes(res, 500, { ok: false, error: 'could not save your decision' });
+        }
+      }
+      return true;
+    }
+
+    // -- portal link by email (Phase J1) -----------------------------------
+    // A customer who lost their portal link enters their email; the
+    // server mails them the link — IF a portal exists for that email.
+    // The answer is always {ok:true} either way: the endpoint must
+    // never reveal whether an email has a portal.
+    if (req.method === 'POST' && urlPath === '/api/portal/request-link') {
+      const body = await readJsonBody(req, res);
+      if (!body) return true;
+      const email = String(body.email || '').trim().toLowerCase();
+      if (
+        !email ||
+        email.length > 254 ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+      ) {
+        jsonRes(res, 400, { ok: false, error: 'Enter a valid email address.' });
+        return true;
+      }
+      if (!portalLinkIpAllowed(req)) {
+        jsonRes(res, 429, {
+          ok: false,
+          error: 'Too many requests — please try again later.',
+        });
+        return true;
+      }
+      try {
+        const { rows } = await pool.query(
+          'SELECT code, shop_name, customer_name FROM portal_links WHERE LOWER(email) = $1 ORDER BY created_at DESC LIMIT 1',
+          [email],
+        );
+        if (rows.length && sendMail) {
+          const lastSent = portalLinkSentAt.get(email) || 0;
+          if (Date.now() - lastSent >= 60000) {
+            portalLinkSentAt.set(email, Date.now());
+            const url = `https://wrenqo.com/portal/${encodeURIComponent(rows[0].code)}`;
+            const shopName = rows[0].shop_name || 'your shop';
+            await sendMail({
+              to: email,
+              subject: `Your ${shopName} customer portal link`,
+              text:
+                `Hi ${rows[0].customer_name || ''},\n\n` +
+                `Here is your customer portal link for ${shopName}:\n${url}\n\n` +
+                `Open it to see your jobs, invoices and quotes. The link is private — please don't share it.\n\n— Wrenqo`,
+            }).catch((e) =>
+              console.error('portal request-link mail error', e.message),
+            );
+          }
+        }
+      } catch (e) {
+        // A database failure must not leak anything either — the same
+        // {ok:true} goes out; the miss is only in the server log.
+        console.error('portal request-link error', e.message);
+      }
+      jsonRes(res, 200, { ok: true });
+      return true;
+    }
+
+    // -- request-link page ---------------------------------------------------
+    if (req.method === 'GET' && urlPath === '/portal') {
+      htmlRes(res, 200, requestLinkPage());
       return true;
     }
 
@@ -601,4 +1065,16 @@ function registerPortalRoutes(ctx) {
   };
 }
 
-module.exports = { registerPortalRoutes, isPortalRoute, handlePortalUnavailable };
+module.exports = {
+  registerPortalRoutes,
+  isPortalRoute,
+  handlePortalUnavailable,
+  // Pure helpers, exported for the node smoke test (portal_smoke_test.js).
+  createCountLimiter,
+  cleanDecisionNote,
+  validateQuoteDecision,
+  quoteTotalCents,
+  shapeQuotes,
+  shapePayments,
+  portalApprovalsEnabled,
+};
