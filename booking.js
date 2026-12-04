@@ -23,24 +23,41 @@
 //   sendMail — ({ to, subject, text }) => Promise<boolean>. Required.
 //
 // Routes (the app's exact contract):
-//   POST /api/book/register       { code, shopName, email, enabled? }
-//                                 -> 200 { ok: true }
-//   GET  /api/book?shop=<code>    -> 200 { ok: true, shopName,
+//   POST /api/book/register       { code, shopName, email, enabled?,
+//                                 depositCents?, approvalRequired?,
+//                                 paymentLink? }
+//                                 -> 200 { ok: true, rules } (Phase I:
+//                                 rules are applied only when sent; a
+//                                 sent-but-invalid rule is a loud 400)
+//   GET  /api/book?shop=<code>    -> 200 { ok: true, shopName, rules,
 //                                 requests: [...] } newest first;
 //                                 404 { ok: false } when the code is
 //                                 unknown — the app reads 404 here as
 //                                 "booking page is not set up yet".
 //   GET  /book/<code>             -> the public booking page (standalone
 //                                 HTML); unknown or disabled code -> a
-//                                 friendly standalone 404 page.
+//                                 friendly standalone 404 page. Phase I:
+//                                 shows the deposit due (never "paid")
+//                                 and the approval wording.
 //   POST /api/book/<code>         { customerName, phone, email, address,
 //                                 trade, service, preferredDate, notes }
-//                                 -> 200 { ok: true, id, mailed };
-//                                 stores the request and emails the shop.
+//                                 -> 200 { ok: true, id, mailed, status,
+//                                 depositCents, approvalRequired };
+//                                 status is 'accepted' when the shop
+//                                 has approval off (instant confirm),
+//                                 'pending' otherwise (Phase I).
 //   POST /api/book/<id>/respond   { status: 'accepted' | 'declined' }
 //                                 -> 200 { ok: true }; on 'accepted' a
 //                                 best-effort confirmation goes to the
 //                                 customer.
+//
+// Phase I (M26): booking rules live on booking_shops (deposit_cents,
+// approval_required default TRUE, payment_link). The deposit is
+// recorded as DUE on the request and on the job the app creates —
+// the page never claims it was paid, and only the owner marks it
+// paid in the app when the money lands (there is no webhook back
+// from the shop's own payment link). Reserve with Google is NOT in
+// this module — it needs a user decision (see the gaps plan).
 //
 // Fail-safe (mirrors sync.js): when the database is unreachable, the
 // list answers 404 (the app's "not set up" signal), the public page
@@ -62,8 +79,22 @@ CREATE TABLE IF NOT EXISTS booking_shops (
   shop_name  TEXT,
   email      TEXT,
   enabled    BOOLEAN DEFAULT true,
+  -- Phase I (M26): booking rules. deposit_cents is the deposit the
+  -- shop asks for with every booking (0 = no deposit); approval_required
+  -- TRUE (the default, and today's behaviour) means a request waits
+  -- here until the owner accepts it; FALSE means bookings are confirmed
+  -- right away. payment_link is the shop's own payment link, shown on
+  -- the booking page as the way to pay the deposit — Wrenqo never
+  -- touches card money, and no deposit is ever claimed paid from the
+  -- page itself (the owner marks it paid in the app when it lands).
+  deposit_cents    INT NOT NULL DEFAULT 0,
+  approval_required BOOLEAN NOT NULL DEFAULT TRUE,
+  payment_link     TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ DEFAULT now()
 );
+ALTER TABLE booking_shops ADD COLUMN IF NOT EXISTS deposit_cents INT NOT NULL DEFAULT 0;
+ALTER TABLE booking_shops ADD COLUMN IF NOT EXISTS approval_required BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE booking_shops ADD COLUMN IF NOT EXISTS payment_link TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS booking_requests (
   id             TEXT PRIMARY KEY,
   code           TEXT REFERENCES booking_shops(code),
@@ -76,8 +107,17 @@ CREATE TABLE IF NOT EXISTS booking_requests (
   preferred_date TEXT,
   notes          TEXT,
   status         TEXT DEFAULT 'pending',
+  -- Phase I (M26): the deposit that was due when this request was
+  -- made (a snapshot of the shop's rules at submit time, so a later
+  -- rule change never rewrites what was asked), and whether the
+  -- server confirmed it at once (approval off) instead of leaving it
+  -- pending for the owner.
+  deposit_cents  INT NOT NULL DEFAULT 0,
+  auto_accepted  BOOLEAN NOT NULL DEFAULT FALSE,
   created_at     TIMESTAMPTZ DEFAULT now()
 );
+ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS deposit_cents INT NOT NULL DEFAULT 0;
+ALTER TABLE booking_requests ADD COLUMN IF NOT EXISTS auto_accepted BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS booking_requests_code_idx
   ON booking_requests (code, created_at DESC);
 `;
@@ -234,6 +274,8 @@ function pageShell(title, inner) {
   button:disabled { opacity: 0.6; }
   .error { display: none; margin-top: 16px; background: #fdecea; color: #b3261e; border: 1px solid #f2b8b1; padding: 12px 14px; border-radius: 10px; font-size: 15px; }
   .done { background: #e9f6ec; border: 1px solid #a9d7b2; padding: 18px; border-radius: 10px; font-size: 16px; }
+  .notice { background: #fff7e0; border: 1px solid #ecd28a; padding: 14px; border-radius: 10px; font-size: 15px; }
+  .paybtn { display: inline-block; margin-top: 10px; background: #0F2A43; color: #fff; font-weight: 700; font-size: 15px; padding: 12px 18px; border-radius: 10px; text-decoration: none; }
   footer { max-width: 560px; margin: 0 auto; padding: 18px 20px 30px; color: #7a8b9c; font-size: 13px; text-align: center; }
 </style>
 </head>
@@ -247,13 +289,41 @@ ${inner}
 function bookingPageHtml(shop) {
   const shopName = shop.shop_name || 'this business';
   const codeJson = JSON.stringify(shop.code);
+  // Phase I (M26): the shop's booking rules shape what the customer
+  // sees. A deposit is shown as DUE — never as paid: the page cannot
+  // know whether the customer paid (there is no webhook back from the
+  // shop's own payment link), so only the owner marks it paid, in the
+  // app, when the money actually lands.
+  const depositCents = shop.deposit_cents != null ? Number(shop.deposit_cents) || 0 : 0;
+  const approvalRequired = shop.approval_required !== false;
+  const paymentLink = shop.payment_link ? String(shop.payment_link) : '';
+  const depositLabel = depositCents % 100 === 0
+    ? '$' + String(depositCents / 100)
+    : '$' + (depositCents / 100).toFixed(2);
+  const depositNotice = depositCents > 0
+    ? `<div class="notice"><strong>A ${depositLabel} deposit is due with this booking.</strong><br>` +
+      (paymentLink
+        ? `Pay it with the button below, or the shop will be in touch to take it.<br><a class="paybtn" href="${escapeHtml(paymentLink)}" target="_blank" rel="noopener">Pay ${depositLabel} deposit</a>`
+        : `The shop will be in touch to take it.`) +
+      `</div>`
+    : '';
+  const depositDoneLine = depositCents > 0
+    ? `<br>A ${depositLabel} deposit is due — ` +
+      (paymentLink
+        ? `you can pay it with the Pay deposit button above.`
+        : `the shop will be in touch to take it.`)
+    : '';
+  const bandSub = approvalRequired
+    ? `Tell us what you need and ${escapeHtml(shopName)} will get back to you to confirm a time.`
+    : `Tell us what you need — your booking is confirmed right away, and ${escapeHtml(shopName)} will be in touch about the time.`;
   const inner = `
 <header class="band"><div class="wrap">
   <p class="brand">Wrenqo booking</p>
   <h1>Book with ${escapeHtml(shopName)}</h1>
-  <p>Tell us what you need and ${escapeHtml(shopName)} will get back to you to confirm a time.</p>
+  <p>${bandSub}</p>
 </div></header>
 <main>
+  ${depositNotice}
   <form id="bookForm" novalidate>
     <label for="fName">Your name <span class="req">*</span></label>
     <input id="fName" name="customerName" type="text" autocomplete="name" required>
@@ -272,9 +342,13 @@ function bookingPageHtml(shop) {
     <div class="error" id="bookError"></div>
     <button type="submit" id="bookSubmit">Send booking request</button>
   </form>
-  <div class="done" id="bookDone" hidden>
+  <div class="done" id="bookDonePending" hidden>
     <strong>Thanks — your request has been sent.</strong><br>
-    ${escapeHtml(shopName)} has received it and will be in touch to confirm your booking.
+    ${escapeHtml(shopName)} has received it and will be in touch to confirm your booking.${depositDoneLine}
+  </div>
+  <div class="done" id="bookDoneConfirmed" hidden>
+    <strong>Thanks — your booking is confirmed.</strong><br>
+    ${escapeHtml(shopName)} will be in touch to confirm the time.${depositDoneLine}
   </div>
 </main>
 <script>
@@ -316,7 +390,12 @@ function bookingPageHtml(shop) {
       return res.json().catch(function () { return {}; }).then(function (body) {
         if (res.ok && body.ok) {
           form.hidden = true;
-          document.getElementById('bookDone').hidden = false;
+          // Phase I (M26): an instantly-confirmed booking (approval
+          // off) gets the confirmed wording; anything else gets the
+          // sent-for-review wording. The deposit line rides on both.
+          var doneId = body.status === 'accepted' ? 'bookDoneConfirmed' : 'bookDonePending';
+          var doneBox = document.getElementById(doneId);
+          if (doneBox) doneBox.hidden = false;
         } else {
           errorBox.textContent = body.error || 'Something went wrong — please try again.';
           errorBox.style.display = 'block';
@@ -377,9 +456,43 @@ function validCode(code) {
   return code.length >= 3 && code.length <= 60 && CODE_RE.test(code);
 }
 
+// Phase I (M26): booking-rule validation. The deposit is a whole-cent
+// amount the owner sets; anything outside 0..$100,000 is rejected, so
+// a typo (or a hostile client) cannot set a $1,000,000 deposit. The
+// payment link is the shop's own checkout/payment URL — it must be a
+// real http(s) link, or empty (no link: the shop collects the deposit
+// its own way and says so on the page).
+const MAX_DEPOSIT_CENTS = 10000000; // $100,000
+const MAX_LINK_CHARS = 500;
+
+function clampDepositCents(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const cents = Math.trunc(n);
+  if (cents < 0 || cents > MAX_DEPOSIT_CENTS) return null;
+  return cents;
+}
+
+function validPaymentLink(value) {
+  if (value === '') return true;
+  if (value.length > MAX_LINK_CHARS) return false;
+  return /^https?:\/\/\S+$/.test(value);
+}
+
+// The shop's booking rules as the app stores them (see
+// BookingRules in lib/services.dart). approvalRequired defaults to
+// TRUE — today's behaviour: every request waits for the owner.
+function rulesFromRow(row) {
+  return {
+    depositCents: row && row.deposit_cents != null ? Number(row.deposit_cents) || 0 : 0,
+    approvalRequired: row ? row.approval_required !== false : true,
+    paymentLink: row && row.payment_link ? String(row.payment_link) : '',
+  };
+}
+
 async function findShop(db, code) {
   const out = await db.query(
-    'SELECT code, shop_name, email, enabled FROM booking_shops WHERE code = $1',
+    'SELECT code, shop_name, email, enabled, deposit_cents, approval_required, payment_link FROM booking_shops WHERE code = $1',
     [code]
   );
   return out.rows.length ? out.rows[0] : null;
@@ -400,16 +513,73 @@ async function handleRegister(req, res, db) {
   // A non-boolean `enabled` counts as "not given" (default true), so an
   // old client sending something unexpected cannot break registration.
   const enabled = typeof data.enabled === 'boolean' ? data.enabled : true;
+  // Phase I (M26): booking rules ride on the same register call. Each
+  // rule is applied ONLY when the client sends it — an old client, or
+  // a plain enable/disable call, never clobbers rules it did not send.
+  // A rule that is sent but invalid is a loud 400, never a silent
+  // fallback: the owner must see that their deposit did not save.
+  let depositCents = null;
+  let approvalRequired = null;
+  let paymentLink = null;
+  if (data.depositCents !== undefined) {
+    depositCents = clampDepositCents(data.depositCents);
+    if (depositCents === null) {
+      return jsonRes(res, 400, { ok: false, error: 'deposit must be between $0 and $100,000' });
+    }
+  }
+  if (data.approvalRequired !== undefined) {
+    if (typeof data.approvalRequired !== 'boolean') {
+      return jsonRes(res, 400, { ok: false, error: 'approvalRequired must be true or false' });
+    }
+    approvalRequired = data.approvalRequired;
+  }
+  if (data.paymentLink !== undefined) {
+    paymentLink = String(data.paymentLink || '').trim();
+    if (!validPaymentLink(paymentLink)) {
+      return jsonRes(res, 400, { ok: false, error: 'payment link must be a full https:// link, or empty' });
+    }
+  }
+  const setParts = [
+    'shop_name = EXCLUDED.shop_name',
+    'email = EXCLUDED.email',
+    'enabled = EXCLUDED.enabled',
+  ];
+  const values = [code, shopName, email, enabled];
+  // Rule columns are added only when the client sent them, and each
+  // one remembers its own $n placeholder — the INSERT and the UPDATE
+  // share the same values array, so the indices must not drift.
+  const ruleCols = [];
+  if (depositCents !== null) {
+    values.push(depositCents);
+    ruleCols.push({ col: 'deposit_cents', ph: '$' + values.length });
+    setParts.push('deposit_cents = $' + values.length);
+  }
+  if (approvalRequired !== null) {
+    values.push(approvalRequired);
+    ruleCols.push({ col: 'approval_required', ph: '$' + values.length });
+    setParts.push('approval_required = $' + values.length);
+  }
+  if (paymentLink !== null) {
+    values.push(paymentLink);
+    ruleCols.push({ col: 'payment_link', ph: '$' + values.length });
+    setParts.push('payment_link = $' + values.length);
+  }
+  // The INSERT carries the rule columns too (a fresh shop starts with
+  // the sent rules, or the defaults when none were sent).
+  const insertCols = ['code', 'shop_name', 'email', 'enabled'];
+  const insertVals = ['$1', '$2', '$3', '$4'];
+  for (const r of ruleCols) {
+    insertCols.push(r.col);
+    insertVals.push(r.ph);
+  }
   await db.query(
-    `INSERT INTO booking_shops (code, shop_name, email, enabled)
-     VALUES ($1, $2, $3, $4)
-     ON CONFLICT (code) DO UPDATE
-       SET shop_name = EXCLUDED.shop_name,
-           email = EXCLUDED.email,
-           enabled = EXCLUDED.enabled`,
-    [code, shopName, email, enabled]
+    `INSERT INTO booking_shops (${insertCols.join(', ')})
+     VALUES (${insertVals.join(', ')})
+     ON CONFLICT (code) DO UPDATE SET ${setParts.join(', ')}`,
+    values
   );
-  return jsonRes(res, 200, { ok: true });
+  const shop = await findShop(db, code);
+  return jsonRes(res, 200, { ok: true, rules: rulesFromRow(shop) });
 }
 
 async function handleList(req, res, db) {
@@ -427,7 +597,8 @@ async function handleList(req, res, db) {
   // only new submissions are blocked.
   const out = await db.query(
     `SELECT id, customer_name, phone, email, address, trade, service,
-            preferred_date, notes, status, created_at
+            preferred_date, notes, status, deposit_cents, auto_accepted,
+            created_at
      FROM booking_requests WHERE code = $1
      ORDER BY created_at DESC LIMIT $2`,
     [shop.code, MAX_REQUESTS_LISTED]
@@ -443,9 +614,16 @@ async function handleList(req, res, db) {
     preferredDate: r.preferred_date ? String(r.preferred_date) : null,
     notes: r.notes || '',
     status: r.status || 'pending',
+    // Phase I (M26): what deposit was due on this request, and
+    // whether the server confirmed it at once (approval off).
+    depositCents: r.deposit_cents != null ? Number(r.deposit_cents) || 0 : 0,
+    autoAccepted: r.auto_accepted === true,
     createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || ''),
   }));
-  return jsonRes(res, 200, { ok: true, shopName: shop.shop_name || '', requests });
+  // Phase I (M26): the shop's current booking rules ride on the list,
+  // so the app shows what the server has — the server is the source
+  // of truth when two phones disagree.
+  return jsonRes(res, 200, { ok: true, shopName: shop.shop_name || '', rules: rulesFromRow(shop), requests });
 }
 
 async function handlePage(req, res, db, urlPath) {
@@ -492,14 +670,28 @@ async function handleSubmit(req, res, db, sendMail, urlPath) {
     service,
     preferredDate: String(data.preferredDate || '').trim() || null,
     notes: String(data.notes || '').trim(),
+    // Phase I (M26): snapshot the deposit that was due when this
+    // request was made — a later rule change never rewrites it.
+    depositCents: shop.deposit_cents != null ? Number(shop.deposit_cents) || 0 : 0,
   };
+  // Phase I (M26): approval OFF means the booking is confirmed at
+  // once — the server marks it accepted here, and the app turns it
+  // into a job on its next fetch (see BookingService: only requests
+  // the server marked auto-accepted are auto-created, so a manual
+  // accept on another phone can never double-create a job). The
+  // customer gets the same confirmation email as a manual accept.
+  // Approval ON (the default, and today's behaviour) leaves the
+  // request pending for the owner to accept or decline.
+  const autoAccepted = shop.approval_required === false;
+  const status = autoAccepted ? 'accepted' : 'pending';
   await db.query(
     `INSERT INTO booking_requests
-       (id, code, customer_name, phone, email, address, trade, service, preferred_date, notes)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+       (id, code, customer_name, phone, email, address, trade, service, preferred_date, notes, status, deposit_cents, auto_accepted)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
     [
       record.id, record.code, record.customerName, record.phone, record.email,
       record.address, record.trade, record.service, record.preferredDate, record.notes,
+      status, record.depositCents, autoAccepted,
     ]
   );
   const text = [
@@ -513,6 +705,8 @@ async function handleSubmit(req, res, db, sendMail, urlPath) {
     'Service: ' + record.service,
     'Preferred date: ' + (record.preferredDate || '-'),
     'Notes: ' + (record.notes || '-'),
+    'Deposit due: ' + (record.depositCents > 0 ? '$' + (record.depositCents / 100).toFixed(2) + ' (not paid yet — mark it paid in the app when it lands)' : 'none'),
+    'Status: ' + (autoAccepted ? 'confirmed instantly (approval is off for this shop)' : 'waiting for your approval'),
     '',
     'This request is also waiting for you in the Wrenqo app — open',
     'Bookings there to accept or decline it.',
@@ -528,7 +722,60 @@ async function handleSubmit(req, res, db, sendMail, urlPath) {
     console.error('booking mail error', e);
     mailed = false;
   }
-  return jsonRes(res, 200, { ok: true, id: record.id, mailed });
+  if (autoAccepted && record.email) {
+    // Same confirmation as a manual accept (Phase D1 comms when
+    // wired, inline send otherwise) — best-effort, never blocks the
+    // 200: the booking already exists either way.
+    const confirmBooking = {
+      id: record.id,
+      customer_name: record.customerName,
+      email: record.email,
+      service: record.service,
+      trade: record.trade,
+      preferred_date: record.preferredDate,
+      shop_name: shop.shop_name,
+      shopEmail: shop.email,
+    };
+    if (notifyBookingAccepted) {
+      try {
+        await notifyBookingAccepted(confirmBooking);
+      } catch (e) {
+        console.error('booking confirmation notify error', e);
+      }
+    } else {
+      const confirmText = [
+        'Hi ' + (record.customerName || 'there') + ',',
+        '',
+        'Good news — your booking request with ' +
+          (shop.shop_name || 'the business') + ' has been accepted.',
+        '',
+        'Service: ' + (record.service || record.trade || '-'),
+        'Preferred date: ' + (record.preferredDate || '-'),
+        '',
+        'The business will be in touch to confirm the time.',
+        '',
+        'Thanks,',
+        'The Wrenqo team',
+      ].join('\n');
+      try {
+        const sent = await sendMail({ to: record.email, subject: 'Your booking is accepted', text: confirmText });
+        if (!sent) console.error('booking confirmation mail failed for', record.id);
+      } catch (e) {
+        console.error('booking confirmation mail error', e);
+      }
+    }
+  }
+  return jsonRes(res, 200, {
+    ok: true,
+    id: record.id,
+    mailed,
+    // Phase I (M26): the page picks its done wording from this, and
+    // the app learns the deposit from the list — both without a
+    // second request.
+    status,
+    depositCents: record.depositCents,
+    approvalRequired: shop.approval_required !== false,
+  });
 }
 
 async function handleRespond(req, res, db, sendMail, urlPath) {
