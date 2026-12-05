@@ -4,7 +4,11 @@
 // via Resend (RESEND_API_KEY env var) first, with Gmail SMTP
 // (SMTP_USER / SMTP_PASS env vars, app password) as fallback.
 // It also sends a confirmation email to the person who signed up.
-// Every request is also appended to trial-requests.jsonl as a backup.
+// Every request is also appended to trial-requests.jsonl as a backup —
+// but the Postgres trial_requests table (see the plan store below) is
+// the PRIMARY store, because the container filesystem is wiped on
+// every Railway redeploy and the jsonl file alone lost every trial
+// (5 Dec 2026: the 28 Nov trial was gone, app said "No active plan").
 // Resend sends over HTTPS, so it is not affected by the Railway network
 // block that stops outbound SMTP to smtp.gmail.com.
 const http = require('http');
@@ -141,33 +145,46 @@ function handleTrial(req, res) {
     let repeatEmail = false;
     let repeatDevice = false;
     let existingTrialEndsAt = null;
+    // Prior records come from BOTH stores: Postgres is the primary
+    // store now, the jsonl file is the backup. Either store can prove
+    // a repeat — the union keeps the one-trial-per-business rule exact
+    // across deploys. Sorted oldest-first so the earliest non-blocked
+    // record governs the trial window, as before.
+    let priorRecords = [];
     try {
       const logPath = path.join(__dirname, 'trial-requests.jsonl');
       if (fs.existsSync(logPath)) {
         const lines = fs.readFileSync(logPath, 'utf8').split('\n');
         for (const line of lines) {
           if (!line.trim()) continue;
-          let prev = null;
-          try { prev = JSON.parse(line); } catch (e) { /* skip bad line */ }
-          if (!prev) continue;
-          if (String(prev.email || '').trim().toLowerCase() === emailLower) {
-            repeatEmail = true;
-            // Earliest NON-blocked record governs the email's trial
-            // window (one trial per email, never extended by repeats).
-            if (!prev.trialBlocked && existingTrialEndsAt === null) {
-              const start = new Date(prev.at || '').getTime();
-              if (!isNaN(start)) {
-                existingTrialEndsAt = new Date(start + 14 * 24 * 3600 * 1000).toISOString();
-              }
-            }
-          }
-          if ((ip && prev.ip === ip) || (deviceFingerprint && prev.deviceFingerprint === deviceFingerprint)) {
-            repeatDevice = true;
-          }
+          try { priorRecords.push(JSON.parse(line)); } catch (e) { /* skip bad line */ }
         }
       }
     } catch (e) {
       /* log unreadable — treat as first trial */
+    }
+    try {
+      priorRecords = priorRecords.concat(await readTrialRowsFromDb(emailLower, ip, deviceFingerprint));
+    } catch (e) {
+      /* DB unavailable — the jsonl records above still apply */
+    }
+    priorRecords.sort((a, b) => String((a && a.at) || '').localeCompare(String((b && b.at) || '')));
+    for (const prev of priorRecords) {
+      if (!prev) continue;
+      if (String(prev.email || '').trim().toLowerCase() === emailLower) {
+        repeatEmail = true;
+        // Earliest NON-blocked record governs the email's trial
+        // window (one trial per email, never extended by repeats).
+        if (!prev.trialBlocked && existingTrialEndsAt === null) {
+          const start = new Date(prev.at || '').getTime();
+          if (!isNaN(start)) {
+            existingTrialEndsAt = new Date(start + 14 * 24 * 3600 * 1000).toISOString();
+          }
+        }
+      }
+      if ((ip && prev.ip === ip) || (deviceFingerprint && prev.deviceFingerprint === deviceFingerprint)) {
+        repeatDevice = true;
+      }
     }
     const trialBlocked = repeatEmail || repeatDevice;
     const repeatReason = repeatEmail ? 'same_email' : (repeatDevice ? 'same_device' : null);
@@ -186,6 +203,11 @@ function handleTrial(req, res) {
       trialBlocked,
       repeatReason,
     };
+    // Postgres is the primary store now (survives redeploys); the
+    // jsonl append below stays as the backup. Best-effort: a DB
+    // failure never blocks the signup — the record is still in the
+    // file and the emails below still go out.
+    await insertTrialRow(record);
     // Always log the request (backup) even if mail is not configured.
     fs.appendFile(
       path.join(__dirname, 'trial-requests.jsonl'),
@@ -449,6 +471,17 @@ function handlePaddleWebhook(req, res) {
         }) + '\n',
         () => {}
       );
+      // Postgres is the primary store now (survives redeploys); the
+      // jsonl append above stays as the backup.
+      await insertProRow({
+        at: record.at,
+        email: customerEmail,
+        source: 'paddle',
+        subscription_id: record.subscription_id,
+        transaction_id: record.transaction_id,
+        event_type: eventType,
+        removed: false,
+      });
       const text = [
         'Wrenqo payment received — customer unlocked (Pro)',
         '',
@@ -605,6 +638,17 @@ function handlePolarWebhook(req, res) {
         }) + '\n',
         () => {}
       );
+      // Postgres is the primary store now (survives redeploys); the
+      // jsonl append above stays as the backup.
+      await insertProRow({
+        at: record.at,
+        email: customerEmail,
+        source: 'polar',
+        subscription_id: record.subscription_id,
+        order_id: record.order_id,
+        event_type: eventType,
+        removed: false,
+      });
       const text = [
         'Wrenqo payment received via Polar — customer unlocked (Pro)',
         '',
@@ -632,6 +676,15 @@ function handlePolarWebhook(req, res) {
         }) + '\n',
         () => {}
       );
+      // Postgres is the primary store now (survives redeploys); the
+      // jsonl append above stays as the backup.
+      await insertProRow({
+        at: record.at,
+        email: customerEmail,
+        source: 'polar',
+        event_type: eventType,
+        removed: true,
+      });
       const text = [
         'Wrenqo Pro access ended via Polar — remove Pro access',
         '',
@@ -659,10 +712,15 @@ function handlePolarWebhook(req, res) {
 // email a 6-digit code, the app sends it back (verify-otp) and receives a
 // signed 30-day token. GET /api/auth/status with that token returns the
 // plan for the token's email:
-//   pro   — the latest pro-customers.jsonl record for the email is a
-//           grant (written by the Polar webhook), or the Polar API (when
-//           POLAR_API_TOKEN is set) shows an active/trialing subscription.
-//   trial — earliest trial-requests.jsonl record for the email + 14 days.
+//   pro   — the latest pro_customers row (Postgres; written by the
+//           Polar/Paddle webhooks) for the email is a grant, or the
+//           Polar API (when POLAR_API_TOKEN is set) shows an
+//           active/trialing subscription. The pro-customers.jsonl file
+//           is only a backup now — it used to be the store, and every
+//           Railway redeploy wiped it.
+//   trial — earliest non-blocked trial_requests row (Postgres) for the
+//           email + 14 days, falling back to trial-requests.jsonl when
+//           Postgres has no row for that email.
 // The signing key is AUTH_SECRET when set, else the Polar webhook secret
 // (already configured). With neither set, the endpoints answer 503.
 // Codes live in memory only (10-minute life, 5 attempts, 60-second resend
@@ -901,14 +959,183 @@ async function polarCancelAtPeriodEnd(email) {
   }
 }
 
+// ------------------------------------------------- plan store (Postgres)
+// Trials + Pro grants are user-facing plan state: they MUST survive a
+// Railway redeploy. They used to live only in trial-requests.jsonl /
+// pro-customers.jsonl in the container filesystem, and every redeploy
+// (fresh container from the repo) wiped them — the 28 Nov 2026 trial
+// for hellowrenqo@gmail.com was lost that way and the app answered
+// "No active plan found for this email yet" for the correct email.
+// The Postgres tables below are now the PRIMARY store; the jsonl
+// appends stay as a backup/audit log. Every helper here is fail-soft:
+// with no DATABASE_URL, or a DB error, it returns null/false and the
+// caller falls back to the jsonl file, exactly as before — a database
+// outage must never block a trial signup or a plan check.
+const PLAN_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS trial_requests (
+  id SERIAL PRIMARY KEY,
+  at TIMESTAMPTZ NOT NULL,
+  email TEXT NOT NULL,
+  shop_name TEXT NOT NULL DEFAULT '',
+  trade TEXT NOT NULL DEFAULT '',
+  techs TEXT NOT NULL DEFAULT '',
+  ip TEXT NOT NULL DEFAULT '',
+  device_fingerprint TEXT NOT NULL DEFAULT '',
+  trial_blocked BOOLEAN NOT NULL DEFAULT false,
+  repeat_reason TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS trial_requests_email_idx ON trial_requests (email);
+CREATE INDEX IF NOT EXISTS trial_requests_ip_idx ON trial_requests (ip);
+CREATE INDEX IF NOT EXISTS trial_requests_device_idx ON trial_requests (device_fingerprint);
+CREATE TABLE IF NOT EXISTS pro_customers (
+  id SERIAL PRIMARY KEY,
+  at TIMESTAMPTZ NOT NULL,
+  email TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  subscription_id TEXT NOT NULL DEFAULT '',
+  order_id TEXT NOT NULL DEFAULT '',
+  transaction_id TEXT NOT NULL DEFAULT '',
+  event_type TEXT NOT NULL DEFAULT '',
+  removed BOOLEAN NOT NULL DEFAULT false,
+  reason TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS pro_customers_email_idx ON pro_customers (email);
+-- Restore the owner's own test-shop trial, wiped from the container
+-- filesystem by the 3/4/5 Dec 2026 redeploys. The trial started in-app
+-- on Sat 28 Nov 2026 (hellowrenqo@gmail.com, 'Wrenqo Test Shop',
+-- Plumbing, 1 tech) and runs 14 days, ending Sat 12 Dec 2026. No exact
+-- signup clock time was ever recorded, so the seed uses the START of
+-- 28 Nov PKT (2026-11-28T00:00:00+05:00): the trial then ends at the
+-- START of 12 Dec PKT — it can never run past 12 Dec, and the 11 Dec
+-- subscribe-or-lapse decision deadline is untouched. Guarded: inserts
+-- only when NO trial row exists yet for this email, so it is a no-op
+-- on every later deploy and can never re-grant or extend a trial.
+INSERT INTO trial_requests (at, email, shop_name, trade, techs, ip, device_fingerprint, trial_blocked, repeat_reason)
+SELECT '2026-11-28T00:00:00+05:00'::timestamptz, 'hellowrenqo@gmail.com', 'Wrenqo Test Shop', 'Plumbing', '1', '', '', false, NULL
+WHERE NOT EXISTS (SELECT 1 FROM trial_requests WHERE lower(email) = 'hellowrenqo@gmail.com');
+`;
+let planPool = null;
+if (process.env.DATABASE_URL) {
+  try {
+    const { Pool } = require('pg');
+    planPool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      connectionTimeoutMillis: 5000,
+    });
+    planPool.on('error', (e) => console.error('plan pool idle error', e.message));
+  } catch (e) {
+    console.error('plan store disabled (init failed):', e.message);
+    planPool = null;
+  }
+}
+let planSchemaPromise = null;
+function ensurePlanSchema() {
+  if (!planPool) return Promise.resolve(false);
+  if (!planSchemaPromise) {
+    planSchemaPromise = planPool.query(PLAN_SCHEMA_SQL).then(
+      () => true,
+      (e) => {
+        console.error('plan schema ensure failed:', e.message);
+        planSchemaPromise = null; // let the next call retry
+        return false;
+      }
+    );
+  }
+  return planSchemaPromise;
+}
+// Runs one plan-store query; returns rows, or null when the store is
+// unavailable (no DATABASE_URL, schema not ready, or query failed).
+// Callers treat null as "no Postgres rows" and fall back to jsonl.
+async function planDbQuery(sql, params) {
+  if (!planPool) return null;
+  try {
+    if (!(await ensurePlanSchema())) return null;
+    const res = await planPool.query(sql, params);
+    return res.rows || [];
+  } catch (e) {
+    console.error('plan store query failed:', e.message);
+    return null;
+  }
+}
+// Prior trial records for the abuse check, from Postgres (rows mapped
+// to the jsonl record shape), earliest first. [] on any DB problem,
+// so the caller still has the jsonl file.
+async function readTrialRowsFromDb(emailLower, ip, deviceFingerprint) {
+  const rows = await planDbQuery(
+    `SELECT at, email, shop_name, trade, techs, ip, device_fingerprint, trial_blocked, repeat_reason
+       FROM trial_requests
+      WHERE lower(email) = $1 OR ($2 <> '' AND ip = $2) OR ($3 <> '' AND device_fingerprint = $3)
+      ORDER BY at ASC, id ASC`,
+    [emailLower, ip || '', deviceFingerprint || '']
+  );
+  if (!rows) return [];
+  return rows.map((r) => ({
+    at: r.at instanceof Date ? r.at.toISOString() : String(r.at || ''),
+    email: r.email,
+    shopName: r.shop_name,
+    trade: r.trade,
+    techs: r.techs,
+    ip: r.ip,
+    deviceFingerprint: r.device_fingerprint,
+    trialBlocked: !!r.trial_blocked,
+    repeatReason: r.repeat_reason || null,
+  }));
+}
+// Best-effort insert of one trial record; never throws.
+async function insertTrialRow(record) {
+  if (!planPool) return false;
+  const rows = await planDbQuery(
+    `INSERT INTO trial_requests (at, email, shop_name, trade, techs, ip, device_fingerprint, trial_blocked, repeat_reason)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [record.at, record.email, record.shopName || '', record.trade || '', record.techs || '', record.ip || '', record.deviceFingerprint || '', !!record.trialBlocked, record.repeatReason || null]
+  );
+  return rows !== null;
+}
+// Earliest NON-blocked trial row for an email (the window that governs),
+// or null when the store has none / is unavailable.
+async function readEarliestTrialRowFromDb(emailLower) {
+  const rows = await planDbQuery(
+    `SELECT at FROM trial_requests WHERE lower(email) = $1 AND trial_blocked = false ORDER BY at ASC, id ASC LIMIT 1`,
+    [emailLower]
+  );
+  if (!rows || !rows.length) return null;
+  const at = rows[0].at;
+  return at instanceof Date ? at.toISOString() : String(at || '');
+}
+// Latest Pro row for an email (grant or removal), or null.
+async function readLatestProRowFromDb(emailLower) {
+  const rows = await planDbQuery(
+    `SELECT at, email, removed FROM pro_customers WHERE lower(email) = $1 ORDER BY at DESC, id DESC LIMIT 1`,
+    [emailLower]
+  );
+  if (!rows || !rows.length) return null;
+  return { at: rows[0].at, email: rows[0].email, removed: !!rows[0].removed };
+}
+// Best-effort insert of one Pro grant/removal row; never throws.
+async function insertProRow(row) {
+  if (!planPool) return false;
+  const rows = await planDbQuery(
+    `INSERT INTO pro_customers (at, email, source, subscription_id, order_id, transaction_id, event_type, removed, reason)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [row.at, row.email, row.source || '', row.subscription_id || '', row.order_id || '', row.transaction_id || '', row.event_type || '', !!row.removed, row.reason || null]
+  );
+  return rows !== null;
+}
+
 async function planForEmail(rawEmail) {
   const email = String(rawEmail || '').trim().toLowerCase();
   let pro = false;
   let proSource = null;
   let subscriptionStatus = null;
-  let latest = null;
-  for (const r of readJsonlRecords('pro-customers.jsonl')) {
-    if (String(r.email || '').trim().toLowerCase() === email) latest = r;
+  // Postgres is the primary store; the jsonl file is only consulted
+  // when Postgres has no row for this email.
+  let latest = await readLatestProRowFromDb(email);
+  if (!latest) {
+    for (const r of readJsonlRecords('pro-customers.jsonl')) {
+      if (String(r.email || '').trim().toLowerCase() === email) latest = r;
+    }
   }
   if (latest && !latest.removed) {
     pro = true;
@@ -927,16 +1154,28 @@ async function planForEmail(rawEmail) {
   }
   let trialActive = false;
   let trialEndsAt = null;
-  for (const r of readJsonlRecords('trial-requests.jsonl')) {
-    if (String(r.email || '').trim().toLowerCase() !== email) continue;
-    // P1 §6: a blocked repeat signup never creates a trial window.
-    if (r.trialBlocked) continue;
-    const start = new Date(r.at || '').getTime();
-    if (isNaN(start)) continue;
-    const end = start + 14 * 24 * 3600 * 1000;
-    trialEndsAt = new Date(end).toISOString();
-    trialActive = Date.now() < end;
-    break; // earliest record governs — one trial per email
+  // Postgres first (earliest non-blocked row governs); jsonl only
+  // when Postgres has no row for this email.
+  const dbTrialAt = await readEarliestTrialRowFromDb(email);
+  if (dbTrialAt) {
+    const start = new Date(dbTrialAt).getTime();
+    if (!isNaN(start)) {
+      const end = start + 14 * 24 * 3600 * 1000;
+      trialEndsAt = new Date(end).toISOString();
+      trialActive = Date.now() < end;
+    }
+  } else {
+    for (const r of readJsonlRecords('trial-requests.jsonl')) {
+      if (String(r.email || '').trim().toLowerCase() !== email) continue;
+      // P1 §6: a blocked repeat signup never creates a trial window.
+      if (r.trialBlocked) continue;
+      const start = new Date(r.at || '').getTime();
+      if (isNaN(start)) continue;
+      const end = start + 14 * 24 * 3600 * 1000;
+      trialEndsAt = new Date(end).toISOString();
+      trialActive = Date.now() < end;
+      break; // earliest record governs — one trial per email
+    }
   }
   return { pro, proSource, subscriptionStatus, trialActive, trialEndsAt };
 }
@@ -1091,6 +1330,9 @@ async function handleAuthDeleteAccount(req, res) {
     JSON.stringify({ at, email, removed: true, reason: 'account-deletion' }) + '\n',
     () => {}
   );
+  // Postgres is the primary store now (survives redeploys); the jsonl
+  // append above stays as the backup.
+  await insertProRow({ at, email, removed: true, reason: 'account-deletion' });
   fs.appendFile(
     path.join(__dirname, 'account-deletions.jsonl'),
     JSON.stringify({ at, email, polarCancelled: polar.outcome, polarSubscriptionIds: polar.subscriptionIds, qbTokensDeleted, sqTokensDeleted }) + '\n',
