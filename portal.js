@@ -362,6 +362,7 @@ function shapeInvoices(records, payments) {
 function shapeJobs(records) {
   return records
     .map((j) => ({
+      id: j.id || '',
       title: j.title || '',
       status: j.status || '',
       scheduledAt: j.scheduledAt || null,
@@ -370,6 +371,41 @@ function shapeJobs(records) {
       customerId: j.customerId || '',
     }))
     .sort((a, b) => String(a.scheduledAt || '').localeCompare(String(b.scheduledAt || '')));
+}
+
+// ------------------------------------------------------------------- ETA
+// Phase U1 — ETA math (server twin of the app's route_planner.dart:
+// same 40 km/h average driving speed, same rounding, same 30-minute
+// freshness window). The portal ETA is a snapshot from the tech's
+// last-known location, never a live stream.
+
+function etaHaversineMeters(lat1, lng1, lat2, lng2) {
+  const r = 6371000;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+      Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * r * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function etaMinutesFor(distanceMeters) {
+  if (!(distanceMeters > 0)) return 0;
+  return Math.ceil(((distanceMeters / 1000) / 40) * 60);
+}
+
+function formatEtaText(minutes) {
+  if (!(minutes > 0)) return 'about 5 min';
+  // Never round down to 0 — a 2-minute drive is "about 5 min", not
+  // "about 0 min".
+  const rounded = Math.max(5, Math.round(minutes / 5) * 5);
+  if (rounded < 60) return `about ${rounded} min`;
+  const hours = Math.floor(rounded / 60);
+  const rest = rounded % 60;
+  if (rest === 0) return `about ${hours} hr`;
+  return `about ${hours} hr ${rest} min`;
 }
 
 // ------------------------------------------------------------------- pages
@@ -444,6 +480,7 @@ function portalPage(code, shopName) {
   function cents(c) { return '$' + (c / 100).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
   function dateStr(s) { if (!s) return ''; var d = new Date(s); return isNaN(d) ? '' : d.toLocaleDateString('en-US', {weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'}); }
   function statusLabel(s) { return ({scheduled: 'Scheduled', in_progress: 'In progress', completed: 'Finished', invoiced: 'Invoiced', paid: 'Paid', draft: 'Draft', sent: 'Sent', accepted: 'Accepted', declined: 'Declined', partial: 'Partially paid', overdue: 'Overdue'})[s] || s; }
+  function lastSeenText(s) { if (!s) return ''; var mins = Math.floor((Date.now() - new Date(s).getTime()) / 60000); if (mins < 1) return 'just now'; if (mins < 60) return mins + ' min ago'; var h = Math.floor(mins / 60); if (h < 24) return h + ' hr ago'; var d = Math.floor(h / 24); return d + ' day' + (d === 1 ? '' : 's') + ' ago'; }
   fetch('/api/portal/data?code=' + encodeURIComponent(CODE))
     .then(function(r) { return r.json(); })
     .then(function(d) {
@@ -456,6 +493,9 @@ function portalPage(code, shopName) {
         html += '<div class="row"><div><div>' + j.title + '</div><div class="muted">' + dateStr(j.scheduledAt) + (j.address ? ' · ' + j.address : '') + '</div></div><span class="chip">' + statusLabel(j.status) + '</span></div>';
       });
       html += '</div>';
+      // Phase U1: the ETA line for the next job lands here (one fetch
+      // after the page renders; empty when no location is shared).
+      html += '<div id="eta"></div>';
       html += '<div class="card"><h2>Your invoices</h2>';
       if (!d.invoices.length) html += '<p class="muted">No invoices yet.</p>';
       d.invoices.forEach(function(inv) {
@@ -492,6 +532,32 @@ function portalPage(code, shopName) {
       html += '</div>';
       if (d.totalBalanceCents > 0) html += '<div class="card"><h2>Total balance due: ' + cents(d.totalBalanceCents) + '</h2><p class="muted">Questions about a job or an invoice? Contact ' + (d.shopName || 'your shop') + ' directly.</p></div>';
       el.innerHTML = html;
+      // Phase U1: ETA for the next upcoming job — one fetch, one line.
+      // A snapshot from the technician's last-known location, not a
+      // live stream; a stale or missing location shows no ETA rather
+      // than a made-up one.
+      var upcoming = null;
+      (d.jobs || []).forEach(function(j) {
+        if (upcoming) return;
+        if ((j.status === 'scheduled' || j.status === 'in_progress') && j.id && j.scheduledAt) {
+          var when = new Date(j.scheduledAt).getTime();
+          if (!isNaN(when) && when >= Date.now() - 2 * 60 * 60 * 1000) upcoming = j;
+        }
+      });
+      if (upcoming) {
+        fetch('/api/portal/eta?code=' + encodeURIComponent(CODE) + '&jobId=' + encodeURIComponent(upcoming.id))
+          .then(function(r) { return r.json(); })
+          .then(function(e) {
+            var etaEl = document.getElementById('eta');
+            if (!etaEl || !e.ok || !e.available) return;
+            if (e.stale) {
+              etaEl.innerHTML = '<div class="card"><h2>Technician arrival</h2><p class="muted">The last update from your technician was a while ago — the shop will update you when they are on the way.</p></div>';
+            } else {
+              etaEl.innerHTML = '<div class="card"><h2>Technician arrival</h2><p>Your technician is ' + esc(e.etaText) + ' away (' + e.distanceMiles + ' mi).</p><p class="muted">Last update ' + lastSeenText(e.lastSeenAt) + ' — an estimate from their last shared location, not live tracking.</p></div>';
+            }
+          })
+          .catch(function() {});
+      }
     })
     .catch(function() {
       document.getElementById('content').innerHTML = '<div class="card"><h2>Could not load</h2><p class="muted">Please check your connection and refresh.</p></div>';
@@ -645,6 +711,8 @@ function unavailablePage(what) {
 function isPortalRoute(method, urlPath) {
   if (method === 'POST' && urlPath === '/api/portal/register') return true;
   if (method === 'GET' && urlPath === '/api/portal/data') return true;
+  // Phase U1: the customer ETA for one of their jobs.
+  if (method === 'GET' && urlPath === '/api/portal/eta') return true;
   // Phase J1: portal quote decisions + "email me my link".
   if (method === 'POST' && urlPath === '/api/portal/quote-decision') return true;
   if (method === 'POST' && urlPath === '/api/portal/request-link') return true;
@@ -800,6 +868,91 @@ function registerPortalRoutes(ctx) {
         } else {
           console.error('portal data error', e.message);
           jsonRes(res, 500, { ok: false, error: 'could not load portal' });
+        }
+      }
+      return true;
+    }
+
+    // -- portal ETA (Phase U1) ------------------------------------------
+    // The customer's technician arrival time for one of their jobs:
+    // distance + ETA from the tech's last-known location (synced by
+    // the app when the tech opens the job). No live stream — one
+    // snapshot per request, and a stale location (older than 30 min)
+    // answers stale:true with no ETA rather than a made-up one. The
+    // code + job id are validated together against the shop's synced
+    // records, so a link never leaks another customer's jobs.
+    if (req.method === 'GET' && urlPath === '/api/portal/eta') {
+      const query = new URL(req.url, 'http://localhost').searchParams;
+      const code = String(query.get('code') || '').trim();
+      const jobId = String(query.get('jobId') || '').trim();
+      if (!code || !jobId) {
+        jsonRes(res, 400, { ok: false, error: 'code and jobId are required' });
+        return true;
+      }
+      try {
+        const { rows } = await pool.query(
+          'SELECT * FROM portal_links WHERE code = $1',
+          [code],
+        );
+        if (!rows.length) {
+          jsonRes(res, 404, { ok: false, error: 'This portal link is not active.' });
+          return true;
+        }
+        const link = rows[0];
+        if (!link.business_id) {
+          jsonRes(res, 200, { ok: true, available: false, reason: 'no jobs on record' });
+          return true;
+        }
+        const records = await loadBusinessRecords(pool, link.business_id);
+        const job = (records.get('jobs') || []).find(
+          (j) => String(j.id || '') === jobId &&
+            String(j.customerId || '') === link.customer_id,
+        );
+        if (!job) {
+          jsonRes(res, 404, { ok: false, error: 'job not found' });
+          return true;
+        }
+        const jobLat = parseFloat(job.latitude);
+        const jobLng = parseFloat(job.longitude);
+        const techEmail = String(job.technicianEmail || '').trim().toLowerCase();
+        if (!Number.isFinite(jobLat) || !Number.isFinite(jobLng) || !techEmail) {
+          jsonRes(res, 200, { ok: true, available: false, reason: 'job has no location or technician yet' });
+          return true;
+        }
+        const loc = (records.get('technician_locations') || []).find(
+          (l) => String(l.technicianEmail || l.id || '').trim().toLowerCase() === techEmail,
+        );
+        if (!loc) {
+          jsonRes(res, 200, { ok: true, available: false, reason: 'location not shared yet' });
+          return true;
+        }
+        const locLat = parseFloat(loc.latitude);
+        const locLng = parseFloat(loc.longitude);
+        const seenAt = new Date(loc.updatedAt || '');
+        if (!Number.isFinite(locLat) || !Number.isFinite(locLng) ||
+            Number.isNaN(seenAt.getTime())) {
+          jsonRes(res, 200, { ok: true, available: false, reason: 'location not shared yet' });
+          return true;
+        }
+        const distanceMeters = etaHaversineMeters(locLat, locLng, jobLat, jobLng);
+        const stale = Date.now() - seenAt.getTime() > 30 * 60 * 1000;
+        const minutes = etaMinutesFor(distanceMeters);
+        jsonRes(res, 200, {
+          ok: true,
+          available: true,
+          stale,
+          techName: loc.technicianName || '',
+          lastSeenAt: seenAt.toISOString(),
+          distanceMiles: Math.round(distanceMeters / 160.9344) / 10,
+          etaMinutes: stale ? null : minutes,
+          etaText: stale ? null : formatEtaText(minutes),
+        });
+      } catch (e) {
+        if (isDbFailure(e)) {
+          jsonRes(res, 503, { ok: false, error: 'portal unavailable' });
+        } else {
+          console.error('portal eta error', e.message);
+          jsonRes(res, 500, { ok: false, error: 'could not load ETA' });
         }
       }
       return true;
@@ -1077,4 +1230,8 @@ module.exports = {
   shapeQuotes,
   shapePayments,
   portalApprovalsEnabled,
+  // Phase U1: ETA math, exported for the same smoke test.
+  etaHaversineMeters,
+  etaMinutesFor,
+  formatEtaText,
 };

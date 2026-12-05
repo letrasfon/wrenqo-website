@@ -87,6 +87,12 @@ const SYNC_ENTITIES = new Set([
   // handlers; any team member may push one (a time entry is a work
   // record, not a permission — the app gates who may approve them).
   'time_entries',
+  // Phase U1 (M2): technician last-known locations (one row per tech,
+  // id = their email). Same generic push/pull handlers; the push
+  // additionally requires the caller to push only their OWN row (see
+  // handleSyncPush) — a tech must never be able to move another
+  // tech's pin by pushing a forged record.
+  'technician_locations',
 ]);
 const MAX_PUSH_RECORDS = 500; // mirrors the Stage 2 MAX_SYNC_CHANGES
 const MAX_PULL_RECORDS = 5000;
@@ -299,6 +305,7 @@ async function handleSyncPush(req, res, pool, verifyToken) {
     let accepted = 0;
     let skippedDeletes = 0;
     let skippedRoleRecords = 0;
+    let skippedLocationRecords = 0;
     for (const rec of records) {
       if (isTechnician && rec.deleted) {
         skippedDeletes += 1;
@@ -315,6 +322,17 @@ async function handleSyncPush(req, res, pool, verifyToken) {
            rec.entity === 'team_members' ||
            rec.entity === 'portal_settings') && !isOwner) {
         skippedRoleRecords += 1;
+        continue;
+      }
+      // Phase U1 (M2): a location record is always the caller's own
+      // row (id == their email). Anyone — owner included — pushing
+      // another tech's row is skipped, not rejected, so the rest of
+      // the batch still syncs. Without this, a modified client could
+      // move another technician's pin on the owner's map and fake
+      // the customer ETA.
+      if (rec.entity === 'technician_locations' &&
+          rec.id.toLowerCase() !== email) {
+        skippedLocationRecords += 1;
         continue;
       }
       const out = await client.query(UPSERT_SQL, [
@@ -335,6 +353,7 @@ async function handleSyncPush(req, res, pool, verifyToken) {
       accepted,
       skippedDeletes,
       skippedRoleRecords,
+      skippedLocationRecords,
       serverTime: new Date().toISOString(),
     });
   } catch (e) {
