@@ -318,9 +318,16 @@ async function handleSyncPush(req, res, pool, verifyToken) {
       // and the app's queue drains normally. Without this, any
       // technician with a modified client could grant themselves
       // money permissions by pushing a forged override.
+      // Bug 4 (5 Dec 2026): price_book joins the list. The app gates
+      // Add/Edit to managePriceBook (owner-only by default), but a
+      // modified client could push a forged price change past the
+      // app gate; the server is the backstop, like the team tables.
+      // Reads are unaffected — a dispatcher still pulls the price
+      // book to quote from it.
       if ((rec.entity === 'role_permissions' ||
            rec.entity === 'team_members' ||
-           rec.entity === 'portal_settings') && !isOwner) {
+           rec.entity === 'portal_settings' ||
+           rec.entity === 'price_book') && !isOwner) {
         skippedRoleRecords += 1;
         continue;
       }
