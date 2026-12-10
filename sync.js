@@ -34,6 +34,10 @@
 //                         deleted }] } -> { ok, accepted, serverTime }
 //   GET  /api/sync/pull?since=<iso>    -> { ok, records, serverTime,
 //                                           hasMore }
+//                         (since is compared against the server receipt
+//                         time received_at, not the client's updated_at
+//                         — see handleSyncPull; records carry
+//                         received_at for hasMore pagination.)
 //   POST /api/team/invite { role? }    -> { ok, code, expiresAt, role }
 //                         (owner only; role is dispatcher|technician,
 //                         default technician — the server never issues
@@ -265,14 +269,20 @@ function validateRecord(r) {
 }
 
 const UPSERT_SQL = `
-  INSERT INTO sync_records (business_id, entity, record_id, data, updated_at, deleted)
-  VALUES ($1, $2, $3, $4, $5, $6)
+  INSERT INTO sync_records (business_id, entity, record_id, data, updated_at, deleted, received_at)
+  VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
   ON CONFLICT (business_id, entity, record_id) DO UPDATE
     SET data = EXCLUDED.data,
         updated_at = EXCLUDED.updated_at,
         deleted = EXCLUDED.deleted,
-        received_at = now()
+        received_at = clock_timestamp()
     WHERE EXCLUDED.updated_at > sync_records.updated_at`;
+// received_at is stamped with clock_timestamp(), NOT now(): now() is
+// frozen for the whole transaction, so every row of one multi-record
+// push would share a single receipt time and could straddle a pull
+// page boundary as one indivisible tie. clock_timestamp() advances
+// per statement, so each row gets its own receipt time and hasMore
+// pagination by the last row's received_at cannot skip a tied row.
 
 async function handleSyncPush(req, res, pool, verifyToken) {
   const email = await requireAuth(req, res, verifyToken);
@@ -383,12 +393,32 @@ async function handleSyncPull(req, res, pool, verifyToken) {
     sinceMs = 0; // unparseable URL: fall back to a full pull
   }
   const biz = await resolveBusiness(pool, email);
+  // Cursor fix (10 Dec 2026): the pull is keyed on the SERVER receipt
+  // time (received_at), not the client-supplied updated_at. The app
+  // stores sync_cursor = serverTime after every pull — including empty
+  // ones — so a record created before device B's first pull but pushed
+  // after it has an updated_at older than B's cursor and was never
+  // delivered (B pulled '0 received' forever while the snack said
+  // 'Everything is already in sync'). received_at is stamped by the
+  // server at push time, so any record the server has taken in after
+  // the cursor is delivered. The as-of instant is read first and the
+  // pull only returns rows received at or before it: a record received
+  // after the as-of is excluded here and arrives on the next pull, so
+  // the cursor (which the app sets to the as-of) can never jump past a
+  // record the server already holds.
+  const asOfRes = await pool.query('SELECT now() AS as_of');
+  const asOf = asOfRes.rows[0].as_of;
   const out = await pool.query(
-    `SELECT entity, record_id, data, updated_at, deleted FROM sync_records
-     WHERE business_id = $1 AND updated_at > $2
-     ORDER BY updated_at ASC, entity ASC, record_id ASC
-     LIMIT $3`,
-    [biz.businessId, new Date(sinceMs).toISOString(), MAX_PULL_RECORDS]
+    `SELECT entity, record_id, data, updated_at, deleted, received_at FROM sync_records
+     WHERE business_id = $1 AND received_at > $2 AND received_at <= $3
+     ORDER BY received_at ASC, entity ASC, record_id ASC
+     LIMIT $4`,
+    [
+      biz.businessId,
+      new Date(sinceMs).toISOString(),
+      asOf instanceof Date ? asOf.toISOString() : String(asOf),
+      MAX_PULL_RECORDS,
+    ]
   );
   const records = out.rows.map((r) => ({
     entity: r.entity,
@@ -396,13 +426,14 @@ async function handleSyncPull(req, res, pool, verifyToken) {
     data: r.data,
     updated_at: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
     deleted: r.deleted,
+    received_at: r.received_at instanceof Date ? r.received_at.toISOString() : String(r.received_at),
   }));
   return jsonRes(res, 200, {
     ok: true,
     records,
-    serverTime: new Date().toISOString(),
+    serverTime: asOf instanceof Date ? asOf.toISOString() : String(asOf),
     // True when the cap was hit: the client should pull again with
-    // since = the last record's updated_at.
+    // since = the last record's received_at.
     hasMore: out.rows.length === MAX_PULL_RECORDS,
   });
 }

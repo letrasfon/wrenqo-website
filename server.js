@@ -1124,7 +1124,7 @@ async function insertProRow(row) {
   return rows !== null;
 }
 
-async function planForEmail(rawEmail) {
+async function planForEmailOwn(rawEmail) {
   const email = String(rawEmail || '').trim().toLowerCase();
   let pro = false;
   let proSource = null;
@@ -1178,6 +1178,41 @@ async function planForEmail(rawEmail) {
     }
   }
   return { pro, proSource, subscriptionStatus, trialActive, trialEndsAt };
+}
+
+// The plan for an email: its own trial / Pro grant first, else the plan
+// of the business it belongs to as a team member. A member's own email
+// has no trial and no subscription, so without this the status check
+// returns no plan and the app gate keeps a joined member on "No active
+// plan" forever — even after a successful invite-code join (10 Dec
+// 2026: Waseem's email). The inheritance is one hop only: the owner's
+// own plan is read, never another member's, so plans cannot chain
+// through memberships. No trial window, Pro grant or Polar data is
+// changed here — this only reads the owner's existing plan.
+async function planForEmail(rawEmail) {
+  const own = await planForEmailOwn(rawEmail);
+  if (own.pro || own.trialActive) return own;
+  const memberPlan = await planForBusinessMember(rawEmail);
+  return memberPlan || own;
+}
+
+// The plan of the business an email belongs to as a non-owner member
+// (dispatcher / technician), or null. The sync tenancy rule applies:
+// an explicit join wins over the caller's own auto-created business,
+// so a non-owner membership is preferred.
+async function planForBusinessMember(rawEmail) {
+  const email = String(rawEmail || '').trim().toLowerCase();
+  const rows = await planDbQuery(
+    `SELECT b.owner_email FROM members m
+       JOIN businesses b ON b.id = m.business_id
+      WHERE lower(m.email) = $1 AND m.role <> 'owner'
+      ORDER BY (m.role = 'technician') DESC, m.joined_at ASC LIMIT 1`,
+    [email]
+  );
+  if (!rows || !rows.length) return null;
+  const ownerEmail = String(rows[0].owner_email || '').trim().toLowerCase();
+  if (!ownerEmail || ownerEmail === email) return null;
+  return planForEmailOwn(ownerEmail);
 }
 
 function handleAuthRequestOtp(req, res) {
@@ -1401,6 +1436,8 @@ CREATE TABLE IF NOT EXISTS sync_records (
 );
 CREATE INDEX IF NOT EXISTS sync_records_pull_idx
   ON sync_records (business_id, updated_at);
+CREATE INDEX IF NOT EXISTS sync_records_received_idx
+  ON sync_records (business_id, received_at);
 CREATE TABLE IF NOT EXISTS invite_codes (
   code        TEXT PRIMARY KEY,
   business_id UUID NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
