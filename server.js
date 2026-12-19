@@ -45,7 +45,7 @@ const STATIC_FILES = new Set(['/favicon.ico', '/favicon-16x16.png', '/favicon-32
 
 // Valid page paths (49). Any other GET path returns a real 404 instead of
 // the homepage (soft-404 fix, 2026-11-10).
-const PAGE_PATHS = new Set(['/', '/about-us', '/appliance-repair-software', '/blog', '/blog/flat-rate-pricing-guide', '/blog/same-day-invoicing', '/blog/how-to-choose-field-service-software', '/blog/per-technician-pricing-cost', '/blog/recurring-service-routes', '/blog/working-offline-no-signal', '/cleaning-business-software', '/contact-us', '/customer-portal', '/delete-account', '/electrical-contractor-software', '/faqs', '/field-service-software-by-trade', '/field-service-software-features', '/field-service-software-pricing', '/field-service-software-setup', '/flat-rate-price-book-software', '/garage-door-software', '/handyman-business-software', '/help', '/help/backup-and-restore', '/help/build-price-book', '/help/cancel-subscription', '/help/customer-portal', '/help/delete-your-account', '/help/export-data-and-cancel', '/help/five-minute-setup', '/help/import-customers', '/help/invite-your-team', '/help/job-costs-and-profit', '/help/online-booking', '/help/recurring-jobs', '/help/send-first-invoice', '/help/sign-in-with-email-code', '/help/signatures-and-payments', '/help/start-free-trial', '/help/track-warranties', '/help/web-dashboard', '/hvac-scheduling-app', '/invoicing-software-for-contractors', '/lawn-care-software', '/locksmith-software', '/offline-field-service-app', '/online-booking-software', '/pest-control-software', '/plumbing-scheduling-software', '/pool-service-software', '/privacy-policy', '/quickbooks-field-service-software', '/recurring-jobs-software', '/refund-policy', '/roadmap', '/roofing-contractor-software', '/scheduling-dispatch-software', '/security', '/changelog', '/terms-of-service', '/web-dashboard', '/work-order-app', '/wrenqo-vs-housecall-pro', '/wrenqo-vs-jobber']);
+const PAGE_PATHS = new Set(['/', '/about-us', '/appliance-repair-software', '/blog', '/blog/flat-rate-pricing-guide', '/blog/same-day-invoicing', '/blog/how-to-choose-field-service-software', '/blog/per-technician-pricing-cost', '/blog/recurring-service-routes', '/blog/working-offline-no-signal', '/cleaning-business-software', '/contact-us', '/customer-portal', '/delete-account', '/electrical-contractor-software', '/faqs', '/field-service-software-by-trade', '/field-service-software-features', '/field-service-software-pricing', '/field-service-software-setup', '/flat-rate-price-book-software', '/garage-door-software', '/handyman-software', '/help', '/help/backup-and-restore', '/help/build-price-book', '/help/cancel-subscription', '/help/customer-portal', '/help/delete-your-account', '/help/export-data-and-cancel', '/help/five-minute-setup', '/help/import-customers', '/help/invite-your-team', '/help/job-costs-and-profit', '/help/online-booking', '/help/recurring-jobs', '/help/send-first-invoice', '/help/sign-in-with-email-code', '/help/signatures-and-payments', '/help/start-free-trial', '/help/track-warranties', '/help/web-dashboard', '/hvac-software', '/invoicing-software-for-contractors', '/lawn-care-software', '/locksmith-software', '/offline-field-service-app', '/online-booking-software', '/pest-control-software', '/plumbing-software', '/pool-service-software', '/privacy-policy', '/quickbooks-field-service-software', '/recurring-jobs-software', '/refund-policy', '/roadmap', '/roofing-contractor-software', '/scheduling-dispatch-software', '/security', '/changelog', '/terms-of-service', '/web-dashboard', '/work-order-software', '/wrenqo-vs-housecall-pro', '/wrenqo-vs-jobber', '/field-service-management-software', '/field-service-management-software-for-small-business', '/home-service-software', '/job-management-software', '/field-service-scheduling-software', '/estimating-software', '/contractor-software', '/landscaping-business-software', '/carpet-cleaning-software', '/tree-service-software', '/chimney-sweep-software', '/window-cleaning-software', '/painting-contractor-software', '/septic-service-software', '/snow-removal-software', '/pressure-washing-software']);
 
 let transporter = null;
 function getTransporter() {
@@ -1876,6 +1876,17 @@ const server = http.createServer(async (req, res) => {
   // /field-service-software-pricing (HOLE #1, fixed 4 Dec 2026).
   if (req.method === 'GET' && urlPath === '/pricing') {
     res.writeHead(301, { Location: '/field-service-software-pricing' });
+    return res.end();
+  }
+  // 301: keyword-exact slug renames 2026-12-19 (primary keyword in URL).
+  const SLUG_REDIRECTS = {
+    '/hvac-scheduling-app': '/hvac-software',
+    '/plumbing-scheduling-software': '/plumbing-software',
+    '/handyman-business-software': '/handyman-software',
+    '/work-order-app': '/work-order-software',
+  };
+  if (req.method === 'GET' && SLUG_REDIRECTS[urlPath]) {
+    res.writeHead(301, { Location: SLUG_REDIRECTS[urlPath] });
     return res.end();
   }
   if (req.method === 'GET' && urlPath !== '/sitemap.xml' && urlPath !== '/robots.txt' && !STATIC_FILES.has(urlPath) && !PAGE_PATHS.has(urlPath) && !/^\/guide-images\/[A-Za-z0-9_-]+\.png$/.test(urlPath)) {
