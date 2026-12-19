@@ -38,10 +38,11 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8',
   '.ico': 'image/x-icon',
   '.png': 'image/png',
+  '.pdf': 'application/pdf',
 };
 
 // Static files served from disk (favicon set, 2026-11-25).
-const STATIC_FILES = new Set(['/favicon.ico', '/favicon-16x16.png', '/favicon-32x32.png', '/apple-touch-icon.png']);
+const STATIC_FILES = new Set(['/favicon.ico', '/favicon-16x16.png', '/favicon-32x32.png', '/apple-touch-icon.png', '/assets/wrenqo-small-shop-playbook.pdf']);
 
 // Valid page paths (49). Any other GET path returns a real 404 instead of
 // the homepage (soft-404 fix, 2026-11-10).

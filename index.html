@@ -948,6 +948,20 @@
   .cta-band .btn{position:relative}
   .cta-band .hero-points{position:relative;justify-content:center}
 
+  /* ---------- Free ebook ---------- */
+  .ebook-band{display:grid;grid-template-columns:280px 1fr;gap:44px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:24px;padding:44px;box-shadow:var(--shadow)}
+  .ebook-cover{background:linear-gradient(160deg,var(--navy-900),var(--navy-950));border-radius:14px;padding:30px 26px;color:#fff;box-shadow:var(--shadow-lg);border-bottom:6px solid var(--amber)}
+  .ebook-cover .kicker{color:var(--amber);font-weight:800;font-size:12px;letter-spacing:.1em;text-transform:uppercase;margin-bottom:14px}
+  .ebook-cover h3{color:#fff;font-size:27px;font-weight:800;line-height:1.18;margin-bottom:10px}
+  .ebook-cover p{color:#c3d3ea;font-size:14.5px;line-height:1.55;margin:0}
+  .ebook-band h2{font-size:clamp(26px,4vw,36px);font-weight:800;margin-bottom:12px}
+  .ebook-band .lead{color:var(--ink-soft);font-size:16.5px;line-height:1.65;margin-bottom:18px;max-width:38em}
+  .ebook-band ul{list-style:none;margin:0 0 26px;padding:0;display:grid;grid-template-columns:1fr 1fr;gap:9px 22px}
+  .ebook-band li{display:flex;gap:9px;align-items:flex-start;font-size:15px;color:var(--ink)}
+  .ebook-band li svg,.ebook-band li i[data-lucide]{width:17px;height:17px;color:var(--amber-strong);flex:none;margin-top:2px}
+  .ebook-note{font-size:14px;color:var(--ink-soft);margin-top:14px}
+  @media (max-width:860px){ .ebook-band{grid-template-columns:1fr;padding:32px 24px;gap:28px} .ebook-cover{max-width:300px} .ebook-band ul{grid-template-columns:1fr} }
+
   /* ---------- Legal ---------- */
   .legal-wrap{max-width:780px;margin:0 auto;padding:60px 20px 76px}
   .legal-wrap h1{font-size:clamp(29px,5vw,40px);font-weight:800;margin-bottom:8px}
@@ -2003,6 +2017,32 @@
     </div>
   </section>
 
+
+  <!-- Free ebook -->
+  <section class="block" id="ebook" style="padding-top:8px">
+    <div class="wrap">
+      <div class="ebook-band">
+        <div class="ebook-cover" aria-hidden="true">
+          <div class="kicker">Wrenqo · Free guide</div>
+          <h3>The Small Shop Playbook</h3>
+          <p>Scheduling, quotes and invoices without the paperwork. For home-service shops with 1 to 10 technicians.</p>
+        </div>
+        <div>
+          <div class="rule"></div>
+          <h2>Free ebook: The Small Shop Playbook</h2>
+          <p class="lead">Fourteen pages of practical routines for small home-service shops — one schedule everyone can see, quotes that get approved, invoices sent before you leave the driveway, and a 14-day plan to put it all in place. Written for owners who still turn wrenches.</p>
+          <ul>
+            <li><i data-lucide="check"></i> Scheduling and dispatch without double-bookings</li>
+            <li><i data-lucide="check"></i> Same-day quotes and same-day invoices</li>
+            <li><i data-lucide="check"></i> A flat-rate price book that ends the guessing</li>
+            <li><i data-lucide="check"></i> Recurring jobs, booking links and reviews</li>
+          </ul>
+          <a href="/assets/wrenqo-small-shop-playbook.pdf" class="btn btn-amber" download>Download the free ebook <i data-lucide="download"></i></a>
+          <p class="ebook-note">Free PDF, no email required. Read it on your phone or print it for the shop.</p>
+        </div>
+      </div>
+    </div>
+  </section>
 
   <!-- Site map: the whole site, A to Z -->
   <section class="block" style="padding-top:8px">
@@ -3072,6 +3112,7 @@
         <h4>Resources</h4>
         <ul>
           <li><a href="/field-service-software-pricing" data-nav="pricing">Pricing</a></li>
+          <li><a href="/assets/wrenqo-small-shop-playbook.pdf" download>Free ebook</a></li>
           <li><a href="/blog" data-nav="blog">Blog — field notes</a></li>
           <li><a href="/help" data-nav="help">Help Center</a></li>
           <li><a href="/help/five-minute-setup" data-nav="guide-five-minute-setup">Setup guide</a></li>
