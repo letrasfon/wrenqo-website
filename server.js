@@ -47,6 +47,101 @@ const STATIC_FILES = new Set(['/favicon.ico', '/favicon-16x16.png', '/favicon-32
 // the homepage (soft-404 fix, 2026-11-10).
 const PAGE_PATHS = new Set(['/', '/about-us', '/appliance-repair-software', '/blog', '/blog/flat-rate-pricing-guide', '/blog/same-day-invoicing', '/blog/how-to-choose-field-service-software', '/blog/per-technician-pricing-cost', '/blog/recurring-service-routes', '/blog/working-offline-no-signal', '/cleaning-business-software', '/contact-us', '/customer-portal', '/delete-account', '/electrical-contractor-software', '/faqs', '/field-service-software-by-trade', '/field-service-software-features', '/field-service-software-pricing', '/field-service-software-setup', '/flat-rate-price-book-software', '/garage-door-software', '/handyman-software', '/help', '/help/backup-and-restore', '/help/build-price-book', '/help/cancel-subscription', '/help/customer-portal', '/help/delete-your-account', '/help/export-data-and-cancel', '/help/five-minute-setup', '/help/import-customers', '/help/invite-your-team', '/help/job-costs-and-profit', '/help/online-booking', '/help/recurring-jobs', '/help/send-first-invoice', '/help/sign-in-with-email-code', '/help/signatures-and-payments', '/help/start-free-trial', '/help/track-warranties', '/help/web-dashboard', '/hvac-software', '/invoicing-software-for-contractors', '/lawn-care-software', '/locksmith-software', '/offline-field-service-app', '/online-booking-software', '/pest-control-software', '/plumbing-software', '/pool-service-software', '/privacy-policy', '/quickbooks-field-service-software', '/recurring-jobs-software', '/refund-policy', '/roadmap', '/roofing-contractor-software', '/scheduling-dispatch-software', '/security', '/changelog', '/terms-of-service', '/web-dashboard', '/work-order-software', '/wrenqo-vs-housecall-pro', '/wrenqo-vs-jobber', '/field-service-management-software', '/field-service-management-software-for-small-business', '/home-service-software', '/job-management-software', '/field-service-scheduling-software', '/estimating-software', '/contractor-software', '/landscaping-business-software', '/carpet-cleaning-software', '/tree-service-software', '/chimney-sweep-software', '/window-cleaning-software', '/painting-contractor-software', '/septic-service-software', '/snow-removal-software', '/pressure-washing-software']);
 
+// ---- Server-side per-page title/meta (2026-12-19) ----
+// The SPA sets document.title/meta via JS, but crawlers and social
+// scrapers read the served HTML, which used to carry one generic
+// (homepage) title/meta for every page. Fix: parse the page data
+// (PATHS, SEO, FEATURES, TRADES, COMPARES, POSTS, GUIDES) straight
+// out of index.html and inject each page's own title, meta
+// description, og:title, og:description, og:url and canonical into
+// the HTML before serving it. Parsing index.html (instead of a
+// hand-copied table here) keeps the two in sync automatically.
+// Homepage/unknown paths keep the defaults already in index.html.
+// The robots noindex rule mirrors the client exactly: Help Center
+// hub, Terms, Refund, Contact and Delete Account only.
+const NOINDEX_PATHS = new Set(['/help', '/terms-of-service', '/refund-policy', '/contact-us', '/delete-account']);
+let indexCache = { mtimeMs: 0, html: null, metaByPath: null };
+
+function extractJsLiteral(src, name) {
+  const m = new RegExp('var\\s+' + name + '\\s*=\\s*').exec(src);
+  if (!m) return null;
+  const start = m.index + m[0].length;
+  const open = src[start];
+  const close = open === '[' ? ']' : '}';
+  let depth = 0, inStr = false, esc = false;
+  for (let j = start; j < src.length; j++) {
+    const c = src[j];
+    if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue; }
+    if (c === '"') { inStr = true; continue; }
+    if (c === open) depth++;
+    else if (c === close) { depth--; if (depth === 0) return src.slice(start, j + 1); }
+  }
+  return null;
+}
+
+function buildMetaByPath(html) {
+  const lit = (name) => { const s = extractJsLiteral(html, name); return s ? eval('(' + s + ')') : null; };
+  const PATHS = lit('PATHS'), SEO = lit('SEO');
+  const FEATURES = lit('FEATURES') || [], TRADES = lit('TRADES') || [],
+        COMPARES = lit('COMPARES') || [], POSTS = lit('POSTS') || [], GUIDES = lit('GUIDES') || [];
+  if (!PATHS || !SEO) return null;
+  const bySlug = (arr, s) => arr.find((x) => x.slug === s);
+  const map = {};
+  for (const [token, p] of Object.entries(PATHS)) {
+    let title = null, desc = null, item = null;
+    if (token.startsWith('feature-')) item = bySlug(FEATURES, token.slice(8));
+    else if (token.startsWith('trade-')) item = bySlug(TRADES, token.slice(6));
+    else if (token.startsWith('compare-')) item = bySlug(COMPARES, token.slice(8));
+    else if (token.startsWith('post-')) item = bySlug(POSTS, token.slice(5));
+    else if (token.startsWith('guide-')) item = bySlug(GUIDES, token.slice(6));
+    if (item) { title = item.seoTitle || item.title; desc = item.meta; }
+    else if (SEO[token]) { title = SEO[token].title; desc = SEO[token].desc; }
+    if (title && desc) map['/' + p] = { title, desc };
+  }
+  return map;
+}
+
+function getIndex() {
+  const file = path.join(__dirname, 'index.html');
+  const stat = fs.statSync(file);
+  if (!indexCache.html || stat.mtimeMs !== indexCache.mtimeMs) {
+    const html = fs.readFileSync(file, 'utf8');
+    let metaByPath = null;
+    try { metaByPath = buildMetaByPath(html); }
+    catch (e) { console.error('title/meta parse failed, serving defaults', e); }
+    indexCache = { mtimeMs: stat.mtimeMs, html, metaByPath };
+  }
+  return indexCache;
+}
+
+function escapeHtmlAttr(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function injectPageMeta(html, urlPath, metaByPath) {
+  const meta = metaByPath && metaByPath[urlPath];
+  if (!meta) return html; // homepage handled by map too; unknown = defaults
+  const url = 'https://wrenqo.com' + (urlPath === '/' ? '/' : urlPath);
+  const ogTitle = meta.title.replace(' | Wrenqo', '');
+  let out = html;
+  out = out.replace(/<title>[^<]*<\/title>/, '<title>' + escapeHtmlAttr(meta.title) + '</title>');
+  out = out.replace(/<meta name="description" content="[^"]*" \/>/,
+    '<meta name="description" content="' + escapeHtmlAttr(meta.desc) + '" />');
+  out = out.replace(/<link rel="canonical" href="[^"]*" \/>/,
+    '<link rel="canonical" href="' + url + '" />');
+  out = out.replace(/<meta property="og:title" content="[^"]*" \/>/,
+    '<meta property="og:title" content="' + escapeHtmlAttr(ogTitle) + '" />');
+  out = out.replace(/<meta property="og:description" content="[^"]*" \/>/,
+    '<meta property="og:description" content="' + escapeHtmlAttr(meta.desc) + '" />');
+  out = out.replace(/<meta property="og:url" content="[^"]*" \/>/,
+    '<meta property="og:url" content="' + url + '" />');
+  if (NOINDEX_PATHS.has(urlPath)) {
+    out = out.replace(/<meta name="robots" id="robotsMeta" content="[^"]*" \/>/,
+      '<meta name="robots" id="robotsMeta" content="noindex, follow" />');
+  }
+  return out;
+}
+
 let transporter = null;
 function getTransporter() {
   if (transporter) return transporter;
@@ -1896,6 +1991,15 @@ const server = http.createServer(async (req, res) => {
   let file = path.join(__dirname, 'index.html');
   if (urlPath === '/sitemap.xml' || urlPath === '/robots.txt' || STATIC_FILES.has(urlPath) || /^\/guide-images\/[A-Za-z0-9_-]+\.png$/.test(urlPath)) {
     file = path.join(__dirname, urlPath);
+  }
+  if (file === path.join(__dirname, 'index.html')) {
+    try {
+      const idx = getIndex();
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(injectPageMeta(idx.html, urlPath, idx.metaByPath));
+    } catch (e) {
+      console.error('index serve failed, falling back to file read', e);
+    }
   }
   fs.readFile(file, (err, data) => {
     if (err) {
