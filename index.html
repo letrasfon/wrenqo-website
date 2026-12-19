@@ -4182,7 +4182,7 @@
   }
   function figHtml(img){
     if (!img) return "";
-    if (img.svg) return '<figure class="page-fig hero-fig guide-hero-svg">'+guideHeroVisual(img.svg)+'<figcaption>'+img.cap+'</figcaption></figure>';
+    if (img.svg) { var realShots={portal:"portal_overview.png",dashboard:"home_dashboard.png",import:"import_customers.png",export:"settings_export.png",signin:"sign_in_code.png",deleteacct:"delete_account_dialog.png",cancelsub:"polar_cancelled.png",booking:"booking_on.png",recurring:"job_detail_repeat.png",signpay:"signature_pad.png",profit:"job_detail_costs.png",warranty:"job_detail_warranty.png",backup:"share_backup.png"}; var shot=realShots[img.svg]||"home_dashboard.png"; return '<figure class="page-fig hero-fig"><img src="/guide-images/'+shot+'" alt="'+img.cap.replace(/"/g,"")+'" loading="lazy" width="720" height="1480" /><figcaption>'+img.cap+'</figcaption></figure>'; }
     return '<figure class="page-fig hero-fig"><img src="'+img.src+'" alt="'+img.alt+'" loading="lazy" width="'+(img.w||1920)+'" height="'+(img.h||1280)+'" />'+(img.cap?'<figcaption>'+img.cap+'</figcaption>':"")+'</figure>';
   }
   function heroHtml(crumbs, h1, lead, img){
