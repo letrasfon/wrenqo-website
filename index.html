@@ -1144,7 +1144,10 @@
   .page-fig{text-align:center}
   .page-fig img{width:100%;max-width:340px;height:auto;aspect-ratio:720/900;object-fit:cover;object-position:top;border-radius:12px;display:block;margin:0 auto}
   .page-fig figcaption{font-size:13.5px;color:var(--ink-soft);padding:11px 6px 3px;line-height:1.55}
-  .hero-fig{max-width:560px;margin-top:30px}
+  .hero-fig{max-width:340px;margin:0 auto}
+  .hero-split{display:grid;grid-template-columns:1.15fr .85fr;gap:36px;align-items:center;max-width:none}
+  .hero-media .page-fig{margin:0}
+  @media (max-width:860px){ .hero-split{grid-template-columns:1fr;gap:24px} .hero-fig{max-width:300px} }
   .qa-box{
     background:var(--surface);border:1px solid var(--line);border-left:5px solid var(--amber);border-radius:14px;
     padding:22px 26px;box-shadow:var(--shadow);font-size:16.8px;line-height:1.66;color:var(--ink-soft);
@@ -4183,7 +4186,9 @@
     return '<figure class="page-fig hero-fig"><img src="'+img.src+'" alt="'+img.alt+'" loading="lazy" width="'+(img.w||1920)+'" height="'+(img.h||1280)+'" />'+(img.cap?'<figcaption>'+img.cap+'</figcaption>':"")+'</figure>';
   }
   function heroHtml(crumbs, h1, lead, img){
-    return '<div class="page-hero"><div class="wrap page-hero-in">'+crumbsHtml(crumbs)+'<h1>'+h1+'</h1><p class="lead">'+lead+'</p><div class="hero-ctas"><a href="/field-service-software-pricing" class="btn btn-amber" data-nav="pricing">Start 14-day free trial <i data-lucide="arrow-right"></i></a></div>'+figHtml(img)+'</div></div>';
+    var text = crumbsHtml(crumbs)+'<h1>'+h1+'</h1><p class="lead">'+lead+'</p><div class="hero-ctas"><a href="/field-service-software-pricing" class="btn btn-amber" data-nav="pricing">Start 14-day free trial <i data-lucide="arrow-right"></i></a></div>';
+    if (!img) return '<div class="page-hero"><div class="wrap page-hero-in">'+text+'</div></div>';
+    return '<div class="page-hero"><div class="wrap page-hero-in hero-split"><div class="hero-text">'+text+'</div><div class="hero-media">'+figHtml(img)+'</div></div></div>';
   }
   function pointsHtml(points){
     var out = '<div class="detail-points">';
