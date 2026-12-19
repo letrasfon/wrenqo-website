@@ -1125,6 +1125,26 @@
   @media (max-width:960px){ .sitemap-grid{grid-template-columns:1fr 1fr} }
   @media (max-width:520px){ .sitemap-grid{grid-template-columns:1fr} }
   .hub-card-link{display:block;text-decoration:none;color:inherit}
+  /* Help Center search + categories */
+  .help-search{margin-top:26px;max-width:720px;position:relative}
+  .help-search label{display:block;font-weight:800;color:#fff;font-size:15px;margin-bottom:9px}
+  .help-search-box{display:flex;align-items:center;gap:11px;background:#fff;border:3px solid var(--amber);border-radius:16px;padding:6px 8px 6px 18px;box-shadow:0 18px 38px -18px rgba(0,0,0,.65)}
+  .help-search-box svg,.help-search-box i[data-lucide]{width:24px;height:24px;color:var(--navy-800);flex:none}
+  .help-search input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:#132238;font:inherit;font-size:18px;font-weight:600;padding:13px 2px}
+  .help-search input::placeholder{color:#718096;font-weight:500}
+  .help-search-clear{display:none;border:0;background:var(--navy-900);color:#fff;border-radius:11px;padding:11px 15px;font:inherit;font-weight:800;cursor:pointer;white-space:nowrap}
+  .help-search.has-query .help-search-clear{display:block}
+  .help-search-hint{color:#c2d2e9;font-size:14px;margin-top:10px}
+  .help-cat{margin-top:34px}
+  .help-cat:first-child{margin-top:0}
+  .help-cat-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:15px}
+  .help-cat-head h3{font-size:23px;font-weight:800}
+  .help-cat-head span{color:var(--ink-soft);font-size:14.5px;font-weight:600}
+  .guide-cat-label{display:block;font-size:11px;font-weight:800;letter-spacing:.07em;text-transform:uppercase;color:var(--amber-strong);margin-bottom:7px}
+  .help-no-results{background:var(--surface);border:1px dashed #b9c6d9;border-radius:var(--radius);padding:28px;max-width:760px}
+  .help-no-results h3{font-size:20px;margin-bottom:8px}
+  .help-no-results p{color:var(--ink-soft);line-height:1.65}
+  @media (max-width:560px){ .help-search input{font-size:16.5px;padding:11px 0} .help-search-box{padding-left:13px;border-radius:14px} .help-search-clear{padding:10px 11px} }
   .post-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:26px;box-shadow:var(--shadow);display:flex;flex-direction:column;transition:transform .18s ease,border-color .18s ease}
   .post-card:hover{transform:translateY(-3px);border-color:#c3cfe0}
   @media (prefers-color-scheme: dark){ .post-card:hover{border-color:#2a4a7d} }
@@ -2345,16 +2365,25 @@
       <nav class="crumbs" aria-label="Breadcrumb"><a href="/" data-nav="home">Home</a><span class="sep">›</span><span class="here">Help Center</span></nav>
       <h1>Help Center — <span class="hl">answers in minutes, not tickets</span></h1>
       <p class="lead">Step-by-step guides for everything a small shop does in Wrenqo, from starting the trial to exporting your data. <b style="color:#ffd98a">Every step has a picture of the screen, with an arrow on the exact button to tap.</b> And if a guide doesn't answer it, email <a href="mailto:support@wrenqo.com" style="color:#ffd98a;font-weight:700">support@wrenqo.com</a> — a real person replies, in plain English, within 24 hours.</p>
+      <div class="help-search" id="helpSearchWrap">
+        <label for="helpSearch">What do you need help with?</label>
+        <div class="help-search-box">
+          <i data-lucide="search"></i>
+          <input id="helpSearch" type="search" placeholder="Search guides — try invoice, booking, cancel, team…" autocomplete="off" aria-describedby="helpSearchHint">
+          <button type="button" class="help-search-clear" id="helpSearchClear">Clear</button>
+        </div>
+        <p class="help-search-hint" id="helpSearchHint">Type in your own words. Related guides appear as you type.</p>
+      </div>
     </div>
   </div>
   <section class="block">
     <div class="wrap">
       <div class="section-head">
         <div class="rule"></div>
-        <h2>Guides</h2>
-        <p>Each guide is one job, done in order, with nothing skipped.</p>
+        <h2 id="guideGridHeading">Guides by topic</h2>
+        <p id="guideGridIntro">Each guide is one job, done in order, with nothing skipped.</p>
       </div>
-      <div class="feat-grid" id="guideGrid"></div>
+      <div id="guideGrid" aria-live="polite"></div>
       <div class="example-box" style="margin-top:26px;display:flex;gap:16px;align-items:center;flex-wrap:wrap;justify-content:space-between">
         <div style="max-width:40em">
           <h3><i data-lucide="message-circle-question"></i> Just need a quick answer?</h3>
@@ -4188,6 +4217,30 @@
   }
   ];
 
+  /* Help Center categories + plain-word search keywords for every guide. */
+  var GUIDE_CATEGORIES = ["Getting started","Jobs & schedule","Quotes & invoices","Customers","Team","Account & billing"];
+  var GUIDE_META = {
+    "start-trial":{cat:"Getting started",kw:"trial free start signup sign up register account begin try demo card credit price cost"},
+    "five-minute-setup":{cat:"Getting started",kw:"add setup set up shop business trade technician onboarding wizard configure first steps start"},
+    "sign-in-with-email-code":{cat:"Getting started",kw:"login log in signin sign in code otp email password access locked cant log in verification"},
+    "web-dashboard":{cat:"Getting started",kw:"computer desktop browser dashboard web laptop office big screen iphone ipad mac windows"},
+    "online-booking":{cat:"Jobs & schedule",kw:"booking book online link customer request appointment schedule calendar website form accept decline"},
+    "recurring-jobs":{cat:"Jobs & schedule",kw:"recurring repeat repeating route schedule weekly monthly quarterly maintenance visit automatic"},
+    "build-price-book":{cat:"Quotes & invoices",kw:"price book pricing flat rate quote estimate rates services items hourly cost menu"},
+    "first-invoice":{cat:"Quotes & invoices",kw:"invoice bill billing payment paid charge send pdf customer owes money collect"},
+    "signatures-and-payments":{cat:"Quotes & invoices",kw:"signature sign payment paid deposit part payment balance collect card cash bank approve"},
+    "job-costs-and-profit":{cat:"Quotes & invoices",kw:"cost profit margin labour labor parts expenses job costing make money report"},
+    "import-customers":{cat:"Customers",kw:"import customers csv spreadsheet excel list contacts transfer migrate old tool upload"},
+    "customer-portal":{cat:"Customers",kw:"portal customer link balance invoices jobs view share landlord property manager account"},
+    "track-warranties":{cat:"Customers",kw:"warranty warranties equipment address addresses history serial model guarantee property notes"},
+    "invite-your-team":{cat:"Team",kw:"add technician add team member invite team technician tech employee staff join code dispatcher role add user seat"},
+    "export-and-cancel":{cat:"Account & billing",kw:"export cancel download csv data leave quit subscription refund quickbooks backup records"},
+    "cancel-subscription":{cat:"Account & billing",kw:"cancel subscription stop billing payment charge refund polar receipt unsubscribe end plan"},
+    "delete-your-account":{cat:"Account & billing",kw:"delete account remove data erase close account privacy gdpr wipe"},
+    "backup-and-restore":{cat:"Account & billing",kw:"backup restore recover data lost phone new phone export file save copy"}
+  };
+  GUIDES.forEach(function(g){ var m=GUIDE_META[g.slug]||{}; g.cat=m.cat||"Getting started"; g.kw=m.kw||""; });
+
   /* ==================== RENDERING ==================== */
   function bySlug(arr, slug){ for (var i=0;i<arr.length;i++) if (arr[i].slug===slug) return arr[i]; return null; }
 
@@ -4798,6 +4851,60 @@
       + fc + '</svg>';
   }
 
+  function guideCardHtml(g){
+    return '<a class="feat hub-card-link" href="/'+pathFor("guide-"+g.slug)+'" data-nav="guide-'+g.slug+'"><div class="fi"><i data-lucide="'+g.icon+'"></i></div><span class="guide-cat-label">'+g.cat+'</span><h3>'+g.name+'</h3><p>'+g.blurb+'</p><p class="more-link"><span style="font-weight:700;font-size:14.5px;color:var(--navy-700)">Open the guide →</span></p></a>';
+  }
+  function guideSearchText(g){
+    var steps=(g.steps||[]).map(function(x){return x.join(" ");}).join(" ");
+    var faqs=(g.faqs||[]).map(function(x){return x.join(" ");}).join(" ");
+    return {title:(g.name+" "+g.h1+" "+g.title).toLowerCase(),kw:(g.kw+" "+g.cat).toLowerCase(),body:(g.blurb+" "+g.intro+" "+g.meta).toLowerCase(),deep:(steps+" "+faqs+" "+(g.note||"")).toLowerCase().replace(/<[^>]+>/g," ")};
+  }
+  function guideSearchScore(g,query){
+    var q=query.toLowerCase().trim(), terms=q.split(/\s+/).filter(Boolean), t=guideSearchText(g), score=0;
+    if(!terms.length) return 0;
+    if(t.title.indexOf(q)>-1) score+=40;
+    if(t.kw.indexOf(q)>-1) score+=32;
+    terms.forEach(function(term){
+      if(t.title.indexOf(term)>-1) score+=12;
+      if(t.kw.indexOf(term)>-1) score+=10;
+      if(t.body.indexOf(term)>-1) score+=5;
+      if(t.deep.indexOf(term)>-1) score+=2;
+    });
+    return score;
+  }
+  function relatedGuides(g){
+    var words=(g.kw+" "+g.name).toLowerCase().split(/[^a-z0-9]+/).filter(function(w){return w.length>3;});
+    return GUIDES.filter(function(x){return x.slug!==g.slug;}).map(function(x){
+      var score=(x.cat===g.cat?30:0), hay=(x.kw+" "+x.name+" "+x.blurb).toLowerCase();
+      words.forEach(function(w){ if(hay.indexOf(w)>-1) score+=2; });
+      return {g:x,score:score};
+    }).sort(function(a,b){return b.score-a.score;}).slice(0,4).map(function(x){return x.g;});
+  }
+  function renderHelpGuides(query){
+    var gg=document.getElementById("guideGrid"); if(!gg) return;
+    var heading=document.getElementById("guideGridHeading"), intro=document.getElementById("guideGridIntro");
+    query=(query||"").trim();
+    if(query){
+      var results=GUIDES.map(function(g){return {g:g,score:guideSearchScore(g,query)};})
+        .filter(function(x){return x.score>0;})
+        .sort(function(a,b){return b.score-a.score;});
+      if(heading) heading.textContent=results.length ? "Related guides" : "No guide found";
+      if(intro) intro.textContent=results.length ? results.length+(results.length===1?" guide matches":" guides match")+" “"+query+"” — best match first." : "Try a shorter word, like invoice, booking, team or cancel.";
+      gg.innerHTML=results.length
+        ? '<div class="feat-grid">'+results.map(function(x){return guideCardHtml(x.g);}).join("")+'</div>'
+        : '<div class="help-no-results"><h3>We could not find that guide</h3><p>Try different words, or email <a href="mailto:support@wrenqo.com" style="font-weight:700">support@wrenqo.com</a> — a real person replies within 24 hours.</p></div>';
+    } else {
+      if(heading) heading.textContent="Guides by topic";
+      if(intro) intro.textContent="Each guide is one job, done in order, with nothing skipped.";
+      gg.innerHTML=GUIDE_CATEGORIES.map(function(cat){
+        var items=GUIDES.filter(function(g){return g.cat===cat;});
+        if(!items.length) return "";
+        return '<div class="help-cat"><div class="help-cat-head"><h3>'+cat+'</h3><span>'+items.length+(items.length===1?" guide":" guides")+'</span></div><div class="feat-grid">'+items.map(guideCardHtml).join("")+'</div></div>';
+      }).join("");
+    }
+    icons();
+  }
+
   function renderGuide(g){
     var visuals = GUIDE_VISUALS[g.slug] || [];
     var steps = '<ol class="gsteps">';
@@ -4809,7 +4916,7 @@
       steps += '<li><div class="gstep-main"><p class="gstep-text">'+s[0]+' '+s[1]+'</p>'+fig+'</div></li>';
     });
     steps += '</ol>';
-    var others = GUIDES.filter(function(x){ return x.slug!==g.slug; }).slice(0,4);
+    var others = relatedGuides(g);
     var html = heroHtml(
       [{label:"Home", href:"/", nav:"home"},{label:"Help Center", token:"help"},{label:g.name}],
       g.h1, g.intro, g.img || null);
@@ -4820,7 +4927,7 @@
       + (g.extra ? '<div class="example-box" style="margin-top:18px;max-width:760px"><h3><i data-lucide="file-spreadsheet"></i> '+g.extra.h+'</h3>' + g.extra.paras.map(function(pp){ return '<p style="margin-bottom:10px">'+pp+'</p>'; }).join("") + '</div>' : '')
       + '</div></section>';
     html += faqSection(g.faqs, "Before you ask");
-    html += relatedHtml("More guides", others, "guide");
+    html += '<section class="block tight" style="padding-top:0"><div class="wrap"><div class="section-head" style="margin-bottom:18px"><h2 style="font-size:clamp(22px,3.4vw,29px)">Related articles</h2><p>More help on the same topic.</p></div><div class="feat-grid">'+others.map(guideCardHtml).join("")+'</div></div></section>';
     html += ctaBand("Now do it in the app, not just in this guide.", "Start the 14-day free trial instantly in the app — sign up takes about a minute, no credit card. Website form requests are set up the same day. No sales call, cancel anytime.", "Start your free trial");
     document.getElementById("detail-guide").innerHTML = html;
   }
@@ -4844,10 +4951,23 @@
     if (pg) pg.innerHTML = POSTS.map(function(p){
       return '<a class="post-card hub-card-link" href="/'+pathFor("post-"+p.slug)+'" data-nav="post-'+p.slug+'"><p class="pc-meta">'+p.cat+' · '+p.read+'</p><h3>'+p.title+'</h3><p>'+p.excerpt+'</p><p class="more-link"><span style="font-weight:700;font-size:14.5px;color:var(--navy-700)">Read the article →</span></p></a>';
     }).join("");
-    var gg = document.getElementById("guideGrid");
-    if (gg) gg.innerHTML = GUIDES.map(function(g){
-      return '<a class="feat hub-card-link" href="/'+pathFor("guide-"+g.slug)+'" data-nav="guide-'+g.slug+'"><div class="fi"><i data-lucide="'+g.icon+'"></i></div><h3>'+g.name+'</h3><p>'+g.blurb+'</p><p class="more-link"><span style="font-weight:700;font-size:14.5px;color:var(--navy-700)">Open the guide →</span></p></a>';
-    }).join("");
+    renderHelpGuides("");
+    var helpSearch = document.getElementById("helpSearch");
+    if (helpSearch && !helpSearch.dataset.bound) {
+      helpSearch.dataset.bound = "1";
+      var helpWrap = document.getElementById("helpSearchWrap");
+      var helpClear = document.getElementById("helpSearchClear");
+      helpSearch.addEventListener("input", function(){
+        if (helpWrap) helpWrap.classList.toggle("has-query", !!helpSearch.value.trim());
+        renderHelpGuides(helpSearch.value);
+      });
+      if (helpClear) helpClear.addEventListener("click", function(){
+        helpSearch.value = "";
+        if (helpWrap) helpWrap.classList.remove("has-query");
+        renderHelpGuides("");
+        helpSearch.focus();
+      });
+    }
   }
 
   /* ==================== SEO + SCHEMA PER PAGE ==================== */
