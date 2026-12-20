@@ -4942,7 +4942,10 @@
       var incl = f.soon
         ? '<span class="incl"><i data-lucide="clock"></i> In development — coming soon</span>'
         : '<span class="incl"><i data-lucide="check"></i> Included in the $39 plan</span>';
-      var shot = f.img && f.img.src ? '<img class="hub-shot" src="/'+f.img.src+'" alt="'+f.img.alt.replace(/"/g,"&quot;")+'" loading="lazy" width="720" height="1480" />' : '<div class="fi"><i data-lucide="'+f.icon+'"></i></div>';
+      var hubSrc = f.slug==="invoicing" ? "guide-images/invoice_detail.png" : (f.img && f.img.src);
+      var hubAlt = f.slug==="invoicing" ? "Invoicing software for contractors — invoice INV-1001 sent, with line items and total" : (f.img && f.img.alt);
+      var hubPos = f.slug==="invoicing" ? "center 6%" : (f.slug==="quickbooks" ? "center 90%" : "top");
+      var shot = hubSrc ? '<img class="hub-shot" style="object-position:'+hubPos+'" src="/'+hubSrc+'" alt="'+String(hubAlt).replace(/"/g,"&quot;")+'" loading="lazy" width="720" height="1480" />' : '<div class="fi"><i data-lucide="'+f.icon+'"></i></div>';
       return '<a class="feat hub-card-link" href="/'+pathFor("feature-"+f.slug)+'" data-nav="feature-'+f.slug+'">'+shot+'<h3>'+f.name+'</h3><p>'+f.blurb+'</p>'+incl+'<p class="more-link"><span style="font-weight:700;font-size:14.5px;color:var(--navy-700)">Full page →</span></p></a>';
     }).join("");
     if (fh) fh.innerHTML += COMPARES.map(function(c){
