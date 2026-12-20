@@ -4286,7 +4286,7 @@
   function figHtml(img){
     if (!img) return "";
     if (img.svg) { var realShots={portal:"portal_overview.png",dashboard:"home_dashboard.png",import:"import_customers.png",export:"settings_export.png",signin:"sign_in_code.png",deleteacct:"delete_account_dialog.png",cancelsub:"polar_cancelled.png",booking:"booking_on.png",recurring:"job_detail_repeat.png",signpay:"signature_pad.png",profit:"job_detail_costs.png",warranty:"job_detail_warranty.png",backup:"share_backup.png"}; var shot=realShots[img.svg]||"home_dashboard.png"; return '<figure class="page-fig hero-fig"><img src="/guide-images/'+shot+'" alt="'+img.cap.replace(/"/g,"")+'" loading="lazy" width="720" height="1480" /><figcaption>'+img.cap+'</figcaption></figure>'; }
-    return '<figure class="page-fig hero-fig'+(img.wide?" wide":"")+'"><img src="'+img.src+'" alt="'+img.alt+'" loading="lazy" width="'+(img.w||1920)+'" height="'+(img.h||1280)+'" />'+(img.cap?'<figcaption>'+img.cap+'</figcaption>':"")+'</figure>';
+    return '<figure class="page-fig hero-fig'+(img.wide?" wide":"")+'"><img src="'+(img.src.charAt(0)==="/"||img.src.indexOf("http")===0?img.src:"/"+img.src)+'" alt="'+img.alt+'" loading="lazy" width="'+(img.w||1920)+'" height="'+(img.h||1280)+'" />'+(img.cap?'<figcaption>'+img.cap+'</figcaption>':"")+'</figure>';
   }
   function heroHtml(crumbs, h1, lead, img){
     var text = crumbsHtml(crumbs)+'<h1>'+h1+'</h1><p class="lead">'+lead+'</p><div class="hero-ctas"><a href="/field-service-software-pricing" class="btn btn-amber" data-nav="pricing">Start 14-day free trial <i data-lucide="arrow-right"></i></a></div>';
