@@ -1184,6 +1184,9 @@
   .page-fig img{width:100%;max-width:340px;height:auto;aspect-ratio:720/900;object-fit:cover;object-position:top;border-radius:12px;display:block;margin:0 auto}
   .page-fig figcaption{font-size:13.5px;color:var(--ink-soft);padding:11px 6px 3px;line-height:1.55}
   .hero-fig{max-width:340px;margin:0 auto}
+  .page-fig.wide{max-width:560px}
+  .page-fig.wide img{max-width:100%;aspect-ratio:1280/540}
+  .gstep-fig.wide img{max-width:100%;aspect-ratio:1280/540}
   .hero-split{display:grid;grid-template-columns:1.15fr .85fr;gap:36px;align-items:center;max-width:1160px;margin:0 auto}
   .hero-media .page-fig{margin:0}
   @media (max-width:860px){ .hero-split{grid-template-columns:1fr;gap:24px} .hero-fig{max-width:300px} }
@@ -3398,7 +3401,7 @@
       meta:"Wrenqo web dashboard: sign in at wrenqo.com/dashboard with the same email code as the app and see jobs, invoices, customers and balances on a computer screen.",
       h1:"Web dashboard — your whole shop, on the computer screen",
       quick:"<b>Quick answer:</b> Open wrenqo.com/dashboard in any browser and sign in with the same email code as the app. Jobs, invoices, customers and balances are all there on the big screen — the same shop you run from your phone, at desk size.",
-      img:{ src:"guide-images/reports.png", alt:"Web dashboard — revenue and job reports for the shop", cap:"Sign in at wrenqo.com/dashboard with the same email code \\\\u2014 jobs, invoices, customers and balances on the computer." },
+      img:{ src:"guide-images/web_dashboard.png", alt:"Web dashboard — the dashboard sign-in page on a computer, email code, no password", cap:"The web dashboard sign-in at wrenqo.com/dashboard — same email code as the app, no password.", w:1280, h:540, wide:true },
       points:[
         ["Same sign-in as the app","Enter your email, type the 6-digit code we send — no new account, no password. The dashboard and the app are one shop."],
         ["The week at a glance","Jobs laid out on a big screen: what is on, what is done, what is still open."],
@@ -4177,7 +4180,7 @@
       meta:"Use the Wrenqo web dashboard: go to wrenqo.com/dashboard, sign in with the same email code as the app, and see jobs, invoices, customers and balances on the big screen.",
       h1:"Use the web dashboard on a computer",
       intro:"The same shop, on the big screen: sign in with the same email code as the app — no new account, no password.",
-      img:{ src:"guide-images/sign_in_entry.png", alt:"Use the web dashboard on a computer — the sign-in screen with email code, no password", cap:"Sign in at wrenqo.com/dashboard with the same email code \\\\u2014 jobs, invoices, customers and balances on the computer." },
+      img:{ src:"guide-images/web_dashboard.png", alt:"Use the web dashboard on a computer — the dashboard sign-in page in a browser, email code, no password", cap:"The web dashboard sign-in at wrenqo.com/dashboard — same email code as the app.", w:1280, h:540, wide:true },
       steps:[
         ["<b>Open the dashboard in your browser.</b>","On your computer, go to wrenqo.com/dashboard. Nothing to install — it runs in the browser you already have."],
         ["<b>Enter your email.</b>","Use the same email your Wrenqo account runs on. The dashboard and the app are the same shop, so the sign-in is the same too."],
@@ -4283,7 +4286,7 @@
   function figHtml(img){
     if (!img) return "";
     if (img.svg) { var realShots={portal:"portal_overview.png",dashboard:"home_dashboard.png",import:"import_customers.png",export:"settings_export.png",signin:"sign_in_code.png",deleteacct:"delete_account_dialog.png",cancelsub:"polar_cancelled.png",booking:"booking_on.png",recurring:"job_detail_repeat.png",signpay:"signature_pad.png",profit:"job_detail_costs.png",warranty:"job_detail_warranty.png",backup:"share_backup.png"}; var shot=realShots[img.svg]||"home_dashboard.png"; return '<figure class="page-fig hero-fig"><img src="/guide-images/'+shot+'" alt="'+img.cap.replace(/"/g,"")+'" loading="lazy" width="720" height="1480" /><figcaption>'+img.cap+'</figcaption></figure>'; }
-    return '<figure class="page-fig hero-fig"><img src="'+img.src+'" alt="'+img.alt+'" loading="lazy" width="'+(img.w||1920)+'" height="'+(img.h||1280)+'" />'+(img.cap?'<figcaption>'+img.cap+'</figcaption>':"")+'</figure>';
+    return '<figure class="page-fig hero-fig'+(img.wide?" wide":"")+'"><img src="'+img.src+'" alt="'+img.alt+'" loading="lazy" width="'+(img.w||1920)+'" height="'+(img.h||1280)+'" />'+(img.cap?'<figcaption>'+img.cap+'</figcaption>':"")+'</figure>';
   }
   function heroHtml(crumbs, h1, lead, img){
     var text = crumbsHtml(crumbs)+'<h1>'+h1+'</h1><p class="lead">'+lead+'</p><div class="hero-ctas"><a href="/field-service-software-pricing" class="btn btn-amber" data-nav="pricing">Start 14-day free trial <i data-lucide="arrow-right"></i></a></div>';
@@ -4536,7 +4539,7 @@
       {img: "guide-images/portal_overview.png", cap: "The customer portal — their balance, jobs and invoices on one page."}
     ],
     "web-dashboard": [
-      {img: "guide-images/home_dashboard.png", cap: "The same shop on every screen — open wrenqo.com/dashboard in your computer browser, nothing to install."},
+      {img: "guide-images/web_dashboard.png", wide:true, w:1280, h:540, cap: "The web dashboard sign-in page — open wrenqo.com/dashboard in your computer browser, nothing to install."},
       {img: "guide-images/sign_in_email.png", cap: "The sign-in screen — your account email typed in, the Email me a sign-in code button below it."},
       {img: "guide-images/sign_in_code.png", cap: "The code screen — the 6-digit code from your email typed in, Verify and unlock below it."},
       {img: "guide-images/reports.png", cap: "The whole shop on the big screen — revenue, invoices, customers and balances laid out for a desk."},
@@ -4912,7 +4915,7 @@
     g.steps.forEach(function(s, i){
       var v = visuals[i];
       var fig = "";
-      if (v && v.img) fig = '<figure class="gstep-fig"><img src="/'+v.img+'" alt="'+svgEsc(v.cap)+'" loading="lazy" width="720" height="1480" /><figcaption>'+v.cap+'</figcaption></figure>';
+      if (v && v.img) fig = '<figure class="gstep-fig'+(v.wide?" wide":"")+'"><img src="/'+v.img+'" alt="'+svgEsc(v.cap)+'" loading="lazy" width="'+(v.w||720)+'" height="'+(v.h||1480)+'" /><figcaption>'+v.cap+'</figcaption></figure>';
       else if (v) fig = '<p class="gstep-photo-coming"><b>Photo coming:</b> '+v.cap+'</p>';
       steps += '<li><div class="gstep-main"><p class="gstep-text">'+s[0]+' '+s[1]+'</p>'+fig+'</div></li>';
     });
