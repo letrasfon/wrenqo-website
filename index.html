@@ -703,6 +703,7 @@
   @media (prefers-color-scheme: dark){ .feat{background:var(--surface)} .feat:hover{border-color:#2a4a7d} }
   .feat .fi{width:46px;height:46px;border-radius:12px;background:linear-gradient(140deg,var(--navy-800),var(--navy-950));display:flex;align-items:center;justify-content:center;margin-bottom:14px;box-shadow:0 6px 14px -6px rgba(7,31,66,.5)}
   .feat .fi svg,  .feat .fi i[data-lucide]{width:22px;height:22px;color:var(--amber)}
+  .feat .hub-shot{width:100%;height:150px;object-fit:cover;object-position:top;border-radius:12px;border:1px solid var(--line);display:block;margin-bottom:14px;background:var(--surface)}
   .feat h3{font-size:16.5px;font-weight:700;margin-bottom:6px;line-height:1.32}
   .feat p{font-size:14.8px;color:var(--ink-soft);line-height:1.58}
   .feat .incl{margin-top:11px;font-size:12px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:var(--green);display:inline-flex;gap:6px;align-items:center}
@@ -4938,10 +4939,14 @@
       var incl = f.soon
         ? '<span class="incl"><i data-lucide="clock"></i> In development — coming soon</span>'
         : '<span class="incl"><i data-lucide="check"></i> Included in the $39 plan</span>';
-      return '<a class="feat hub-card-link" href="/'+pathFor("feature-"+f.slug)+'" data-nav="feature-'+f.slug+'"><div class="fi"><i data-lucide="'+f.icon+'"></i></div><h3>'+f.name+'</h3><p>'+f.blurb+'</p>'+incl+'<p class="more-link"><span style="font-weight:700;font-size:14.5px;color:var(--navy-700)">Full page →</span></p></a>';
+      var shot = f.img && f.img.src ? '<img class="hub-shot" src="/'+f.img.src+'" alt="'+f.img.alt.replace(/"/g,"&quot;")+'" loading="lazy" width="720" height="1480" />' : '<div class="fi"><i data-lucide="'+f.icon+'"></i></div>';
+      return '<a class="feat hub-card-link" href="/'+pathFor("feature-"+f.slug)+'" data-nav="feature-'+f.slug+'">'+shot+'<h3>'+f.name+'</h3><p>'+f.blurb+'</p>'+incl+'<p class="more-link"><span style="font-weight:700;font-size:14.5px;color:var(--navy-700)">Full page →</span></p></a>';
     }).join("");
     if (fh) fh.innerHTML += COMPARES.map(function(c){
-      return '<a class="feat hub-card-link" href="/'+pathFor("compare-"+c.slug)+'" data-nav="compare-'+c.slug+'"><div class="fi"><i data-lucide="'+c.icon+'"></i></div><h3>'+c.name+'</h3><p>'+c.blurb+'</p><span class="incl"><i data-lucide="check"></i> Honest comparison — rival prices checked 24 Nov 2026</span><p class="more-link"><span style="font-weight:700;font-size:14.5px;color:var(--navy-700)">See the side-by-side →</span></p></a>';
+      var cshotSrc = c.slug==="housecall-pro" ? "guide-images/settings_plan.png" : (c.img && c.img.src);
+      var cshotAlt = c.slug==="housecall-pro" ? "Wrenqo vs Housecall Pro — plan and account settings, one flat price for the whole shop" : (c.img && c.img.alt);
+      var cshot = cshotSrc ? '<img class="hub-shot" src="/'+cshotSrc+'" alt="'+String(cshotAlt).replace(/"/g,"&quot;")+'" loading="lazy" width="720" height="1480" />' : '<div class="fi"><i data-lucide="'+c.icon+'"></i></div>';
+      return '<a class="feat hub-card-link" href="/'+pathFor("compare-"+c.slug)+'" data-nav="compare-'+c.slug+'">'+cshot+'<h3>'+c.name+'</h3><p>'+c.blurb+'</p><span class="incl"><i data-lucide="check"></i> Honest comparison — rival prices checked 24 Nov 2026</span><p class="more-link"><span style="font-weight:700;font-size:14.5px;color:var(--navy-700)">See the side-by-side →</span></p></a>';
     }).join("");
     var th = document.getElementById("tradeHubGrid");
     if (th) th.innerHTML = TRADES.map(function(t){
