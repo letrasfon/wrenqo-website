@@ -1,5 +1,5 @@
 // Minimal static server for the Wrenqo marketing site on Railway.
-// Serves index.html for every page, plus sitemap.xml and robots.txt.
+// Serves index.html for every page, plus sitemap.xml, robots.txt and llms.txt (AEO).
 // POST /api/trial accepts trial signup requests and emails them to the team
 // via Resend (RESEND_API_KEY env var) first, with Gmail SMTP
 // (SMTP_USER / SMTP_PASS env vars, app password) as fallback.
@@ -136,6 +136,10 @@ function injectPageMeta(html, urlPath, metaByPath) {
     '<meta property="og:description" content="' + escapeHtmlAttr(meta.desc) + '" />');
   out = out.replace(/<meta property="og:url" content="[^"]*" \/>/,
     '<meta property="og:url" content="' + url + '" />');
+
+  if (urlPath === '/field-service-software-pricing') {
+    out = out.replace('</head>', '<script type="application/ld+json">' + "{\"@context\": \"https://schema.org\", \"@type\": \"FAQPage\", \"mainEntity\": [{\"@type\": \"Question\", \"name\": \"Is there a cheaper alternative to Jobber or Housecall Pro for a small shop?\", \"acceptedAnswer\": {\"@type\": \"Answer\", \"text\": \"Yes. Wrenqo is built as a simpler, cheaper alternative for shops with 1 to 10 technicians: one plan at $39 per month flat for the whole shop, with scheduling, dispatch, quoting, online booking, a customer portal, recurring jobs and invoicing included. There are no per-technician fees, no higher tier to unlock core features, no setup fee and no contract. It does not yet have live GPS team tracking or a direct QuickBooks sync (invoices export to QuickBooks as CSV today), so shops that need those two things today should weigh that.\"}}, {\"@type\": \"Question\", \"name\": \"What does field service software cost for a shop with 3 technicians?\", \"acceptedAnswer\": {\"@type\": \"Answer\", \"text\": \"With Wrenqo, $39 per month total \\u2014 the same flat price for 1 technician or 10. There is no per-technician charge, so a 3-technician shop pays $39, not $39 times three. The plan includes scheduling, dispatch, quoting, invoicing, online booking, recurring jobs and full offline mode, with a 14-day free trial that needs no credit card.\"}}, {\"@type\": \"Question\", \"name\": \"Is there an offline invoicing app for plumbers and other trades with no signal?\", \"acceptedAnswer\": {\"@type\": \"Answer\", \"text\": \"Yes. Wrenqo works fully offline: job cards, quotes, photos, voice notes and invoices work with zero cell signal \\u2014 in basements, crawlspaces and rural areas \\u2014 and sync when you are back in coverage. It is built for plumbing, HVAC, electrical and other home-service shops with 1 to 10 technicians, at $39 per month flat.\"}}, {\"@type\": \"Question\", \"name\": \"Can I cancel anytime?\", \"acceptedAnswer\": {\"@type\": \"Answer\", \"text\": \"Yes. There is no contract. Cancel anytime using the manage link in your Polar receipt email, or email support@wrenqo.com. Payments carry a 14-day money-back guarantee, and you can export all your data as CSV before you go.\"}}]}" + '<\/script></head>');
+  }
   if (NOINDEX_PATHS.has(urlPath)) {
     out = out.replace(/<meta name="robots" id="robotsMeta" content="[^"]*" \/>/,
       '<meta name="robots" id="robotsMeta" content="noindex, follow" />');
@@ -1985,12 +1989,12 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(301, { Location: SLUG_REDIRECTS[urlPath] });
     return res.end();
   }
-  if (req.method === 'GET' && urlPath !== '/sitemap.xml' && urlPath !== '/robots.txt' && !STATIC_FILES.has(urlPath) && !PAGE_PATHS.has(urlPath) && !/^\/guide-images\/[A-Za-z0-9_-]+\.png$/.test(urlPath)) {
+  if (req.method === 'GET' && urlPath !== '/sitemap.xml' && urlPath !== '/robots.txt' && urlPath !== '/llms.txt' && !STATIC_FILES.has(urlPath) && !PAGE_PATHS.has(urlPath) && !/^\/guide-images\/[A-Za-z0-9_-]+\.png$/.test(urlPath)) {
     res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end('<!doctype html><html><head><title>Page not found — Wrenqo</title><meta name="robots" content="noindex, follow"></head><body><h1>Page not found</h1><p>Sorry, this page does not exist. <a href="/">Go to the Wrenqo home page</a>.</p></body></html>');
   }
   let file = path.join(__dirname, 'index.html');
-  if (urlPath === '/sitemap.xml' || urlPath === '/robots.txt' || STATIC_FILES.has(urlPath) || /^\/guide-images\/[A-Za-z0-9_-]+\.png$/.test(urlPath)) {
+  if (urlPath === '/sitemap.xml' || urlPath === '/robots.txt' || urlPath === '/llms.txt' || STATIC_FILES.has(urlPath) || /^\/guide-images\/[A-Za-z0-9_-]+\.png$/.test(urlPath)) {
     file = path.join(__dirname, urlPath);
   }
   if (file === path.join(__dirname, 'index.html')) {
